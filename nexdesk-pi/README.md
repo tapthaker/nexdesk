@@ -36,7 +36,7 @@ cd nexdesk-pi
 scripts/download-models.sh
 ```
 
-The cross-build script installs an isolated Rust toolchain under the user cache directory and synchronizes a minimal OpenCV sysroot from the Pi. This ensures the binary is linked against the exact OpenCV ABI available on DietPi:
+The cross-build script installs an isolated Rust toolchain under the user cache directory and synchronizes a minimal OpenCV sysroot from the Pi. This ensures the binary is linked against the exact OpenCV ABI available on DietPi. The first synchronization requires `libopencv-dev` headers on the Pi; subsequent builds reuse the cached headers after that development package is removed:
 
 ```bash
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/cross-build.sh

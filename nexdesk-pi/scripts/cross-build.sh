@@ -44,17 +44,30 @@ rustup toolchain install stable --profile minimal
 rustup target add --toolchain stable "$TARGET"
 
 printf 'Synchronizing the DietPi OpenCV sysroot from %s...\n' "$PI_HOST"
-rsync -a "$PI_HOST:/usr/include/opencv4/" "$SYSROOT/usr/include/opencv4/"
-mkdir -p "$SYSROOT/usr/include/aarch64-linux-gnu"
-rsync -a \
-    "$PI_HOST:/usr/include/aarch64-linux-gnu/opencv4/" \
-    "$SYSROOT/usr/include/aarch64-linux-gnu/opencv4/"
+if ssh "$PI_HOST" test -f /usr/include/opencv4/opencv2/core.hpp \
+    -a -f /usr/include/aarch64-linux-gnu/opencv4/opencv2/cvconfig.h; then
+    rsync -a "$PI_HOST:/usr/include/opencv4/" "$SYSROOT/usr/include/opencv4/"
+    mkdir -p "$SYSROOT/usr/include/aarch64-linux-gnu"
+    rsync -a \
+        "$PI_HOST:/usr/include/aarch64-linux-gnu/opencv4/" \
+        "$SYSROOT/usr/include/aarch64-linux-gnu/opencv4/"
+elif [[ -f $SYSROOT/usr/include/opencv4/opencv2/core.hpp \
+    && -f $SYSROOT/usr/include/aarch64-linux-gnu/opencv4/opencv2/cvconfig.h ]]; then
+    echo 'The Pi has no development headers; using the cached OpenCV headers.'
+else
+    cat >&2 <<EOF
+The Pi has no OpenCV development headers and no cached header sysroot exists.
+Temporarily install libopencv-dev on $PI_HOST, run this script once, and then
+remove the development package. The Pi does not need these headers at runtime.
+EOF
+    exit 1
+fi
 
 file_list=$(mktemp)
 trap 'rm -f "$file_list"' EXIT
 module_paths=()
 for module in "${OPENCV_MODULES[@]}"; do
-    module_paths+=("/usr/lib/aarch64-linux-gnu/libopencv_${module}.so")
+    module_paths+=("/usr/lib/aarch64-linux-gnu/libopencv_${module}.so.410")
 done
 
 ssh "$PI_HOST" bash -s -- "${module_paths[@]}" >"$file_list" <<'REMOTE'
@@ -71,6 +84,10 @@ printf '%s\n' /lib/ld-linux-aarch64.so.1
 REMOTE
 sort -u -o "$file_list" "$file_list"
 rsync -aRL --files-from="$file_list" "$PI_HOST:/" "$SYSROOT/"
+for module in "${OPENCV_MODULES[@]}"; do
+    ln -sfn "libopencv_${module}.so.410" \
+        "$SYSROOT/usr/lib/aarch64-linux-gnu/libopencv_${module}.so"
+done
 
 opencv_link_libs=
 for module in "${OPENCV_MODULES[@]}"; do
