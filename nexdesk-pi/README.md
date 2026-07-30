@@ -17,35 +17,60 @@ The first version will use a pretrained face detector rather than train a new mo
 
 Exact gaze estimation is intentionally out of scope for the first prototype. If calibrated landmarks are insufficient, the next experiment will use a pretrained head-pose model such as 6DRepNet. Custom model training should only follow measured failures of those approaches.
 
-## Build requirements
+## Cross-build and deployment
 
-On DietPi/Debian:
+The Pi is a deployment target, not a build host. Build an ARM64 glibc binary on the development machine and copy only that artifact to DietPi.
+
+On an Arch Linux development machine, install the GNU ARM64 cross-linker once:
 
 ```bash
-apt-get update
-apt-get install -y clang libclang-dev libopencv-dev pkg-config
+sudo pacman -S --needed \
+  aarch64-linux-gnu-gcc \
+  aarch64-linux-gnu-glibc
 ```
 
-Use Rust 1.88 or newer, then build:
+The cross-build script installs an isolated Rust toolchain under the user cache directory and synchronizes a minimal OpenCV sysroot from the Pi. This ensures the binary is linked against the exact OpenCV ABI available on DietPi:
 
 ```bash
 cd nexdesk-pi
-cargo build --release
+NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/cross-build.sh
+```
+
+Deploy the resulting binary:
+
+```bash
+NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/deploy.sh
+```
+
+The Pi needs OpenCV runtime libraries but does not need Cargo, Rust, Clang, source code, or development headers:
+
+```bash
+apt-get install -y \
+  libopencv-core410 \
+  libopencv-imgproc410 \
+  libopencv-imgcodecs410 \
+  libopencv-videoio410
+```
+
+The build artifact is written to:
+
+```text
+target/aarch64-unknown-linux-gnu/release/nexdesk-pi
 ```
 
 ## Camera probe
 
-Connect a UVC webcam and run:
+Connect a UVC webcam and run the deployed binary:
 
 ```bash
-cargo run --release -- probe
+ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi probe
 ```
 
 The default request is device `0` at 640×480 and 30 FPS. Override it when needed:
 
 ```bash
-cargo run --release -- probe \
-  --device 1 \
+ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi probe \
+  --device 0 \
   --width 1280 \
   --height 720 \
   --fps 30
