@@ -97,7 +97,7 @@ ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi detect \
   --frames 30
 ```
 
-Each output line reports the number of faces, confidence, bounding box, and five facial landmarks. The largest face is treated as the primary user. The final line reports detection coverage and measured processing throughput.
+Each output line reports the number of faces, confidence, bounding box, five facial landmarks, and roll-corrected head features normalized by inter-eye distance. Face position and width are also normalized by frame dimensions. The largest face is treated as the primary user. The final line reports detection coverage and measured processing throughput.
 
 ## Planned commands
 

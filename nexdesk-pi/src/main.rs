@@ -6,8 +6,8 @@ use std::{num::NonZeroU32, path::PathBuf, time::Instant};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::Result;
-use opencv::core::Size;
-use vision::{primary_face, DetectorConfig, YuNetDetector};
+use opencv::{core::Size, prelude::MatTraitConst};
+use vision::{primary_face, DetectorConfig, HeadFeatures, YuNetDetector};
 
 const DEFAULT_MODEL_PATH: &str =
     "/usr/local/share/nexdesk/models/face_detection_yunet_2023mar.onnx";
@@ -114,8 +114,9 @@ fn detect(camera_args: CameraArgs, frames: NonZeroU32, model: PathBuf) -> Result
         if let Some(face) = primary_face(&detections) {
             frames_with_faces += 1;
             let [right_eye, left_eye, nose, right_mouth, left_mouth] = face.landmarks;
+            let features = HeadFeatures::from_detection(face, frame.size()?)?;
             println!(
-                "frame={frame_number} faces={} score={:.3} box=({:.1},{:.1},{:.1},{:.1}) right_eye=({:.1},{:.1}) left_eye=({:.1},{:.1}) nose=({:.1},{:.1}) right_mouth=({:.1},{:.1}) left_mouth=({:.1},{:.1})",
+                "frame={frame_number} faces={} score={:.3} box=({:.1},{:.1},{:.1},{:.1}) right_eye=({:.1},{:.1}) left_eye=({:.1},{:.1}) nose=({:.1},{:.1}) right_mouth=({:.1},{:.1}) left_mouth=({:.1},{:.1}) nose_offset=({:.4},{:.4}) mouth_offset=({:.4},{:.4}) roll={:.4} face_center=({:.4},{:.4}) face_width={:.4}",
                 detections.len(),
                 face.score,
                 face.bounding_box.x,
@@ -132,6 +133,14 @@ fn detect(camera_args: CameraArgs, frames: NonZeroU32, model: PathBuf) -> Result
                 right_mouth.y,
                 left_mouth.x,
                 left_mouth.y,
+                features.nose_x,
+                features.nose_y,
+                features.mouth_x,
+                features.mouth_y,
+                features.roll_radians,
+                features.face_center_x,
+                features.face_center_y,
+                features.face_width,
             );
         } else {
             println!("frame={frame_number} faces=0");

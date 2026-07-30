@@ -63,6 +63,94 @@ pub fn primary_face(detections: &[FaceDetection]) -> Option<&FaceDetection> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadFeatures {
+    /// Nose position along the eye line, relative to the eye midpoint and distance.
+    pub nose_x: f32,
+    /// Nose position perpendicular to the eye line, normalized by eye distance.
+    pub nose_y: f32,
+    /// Mouth midpoint position along the eye line, normalized by eye distance.
+    pub mouth_x: f32,
+    /// Mouth midpoint position perpendicular to the eye line, normalized by eye distance.
+    pub mouth_y: f32,
+    pub roll_radians: f32,
+    pub face_center_x: f32,
+    pub face_center_y: f32,
+    pub face_width: f32,
+}
+
+impl HeadFeatures {
+    pub fn from_detection(face: &FaceDetection, frame_size: Size) -> Result<Self> {
+        if frame_size.width <= 0 || frame_size.height <= 0 {
+            bail!("frame dimensions must be greater than zero");
+        }
+        if face.bounding_box.width <= 0.0 || face.bounding_box.height <= 0.0 {
+            bail!("face bounding box dimensions must be greater than zero");
+        }
+
+        let [right_eye, left_eye, nose, right_mouth, left_mouth] = face.landmarks;
+        let eye_dx = left_eye.x - right_eye.x;
+        let eye_dy = left_eye.y - right_eye.y;
+        let eye_distance = eye_dx.hypot(eye_dy);
+        if !eye_distance.is_finite() || eye_distance <= f32::EPSILON {
+            bail!("eye landmarks must be finite and distinct");
+        }
+        let values = [
+            face.bounding_box.x,
+            face.bounding_box.y,
+            face.bounding_box.width,
+            face.bounding_box.height,
+            right_eye.x,
+            right_eye.y,
+            left_eye.x,
+            left_eye.y,
+            nose.x,
+            nose.y,
+            right_mouth.x,
+            right_mouth.y,
+            left_mouth.x,
+            left_mouth.y,
+        ];
+        if values.iter().any(|value| !value.is_finite()) {
+            bail!("face detection coordinates must be finite");
+        }
+
+        let eye_midpoint = Point2f::new(
+            (right_eye.x + left_eye.x) * 0.5,
+            (right_eye.y + left_eye.y) * 0.5,
+        );
+        let mouth_midpoint = Point2f::new(
+            (right_mouth.x + left_mouth.x) * 0.5,
+            (right_mouth.y + left_mouth.y) * 0.5,
+        );
+        let eye_axis = Point2f::new(eye_dx / eye_distance, eye_dy / eye_distance);
+        let down_axis = Point2f::new(-eye_axis.y, eye_axis.x);
+        let project = |point: Point2f| {
+            let dx = point.x - eye_midpoint.x;
+            let dy = point.y - eye_midpoint.y;
+            (
+                (dx * eye_axis.x + dy * eye_axis.y) / eye_distance,
+                (dx * down_axis.x + dy * down_axis.y) / eye_distance,
+            )
+        };
+        let (nose_x, nose_y) = project(nose);
+        let (mouth_x, mouth_y) = project(mouth_midpoint);
+
+        Ok(Self {
+            nose_x,
+            nose_y,
+            mouth_x,
+            mouth_y,
+            roll_radians: eye_dy.atan2(eye_dx),
+            face_center_x: (face.bounding_box.x + face.bounding_box.width * 0.5)
+                / frame_size.width as f32,
+            face_center_y: (face.bounding_box.y + face.bounding_box.height * 0.5)
+                / frame_size.height as f32,
+            face_width: face.bounding_box.width / frame_size.width as f32,
+        })
+    }
+}
+
 pub struct YuNetDetector {
     detector: Ptr<FaceDetectorYN>,
 }
@@ -192,6 +280,42 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("expected at least 15"));
+    }
+
+    #[test]
+    fn extracts_normalized_head_features() {
+        let face = FaceDetection {
+            bounding_box: Rect2f::new(0.0, 0.0, 100.0, 200.0),
+            landmarks: [
+                Point2f::new(30.0, 50.0),
+                Point2f::new(70.0, 50.0),
+                Point2f::new(50.0, 70.0),
+                Point2f::new(40.0, 90.0),
+                Point2f::new(60.0, 90.0),
+            ],
+            score: 0.99,
+        };
+        let features = HeadFeatures::from_detection(&face, Size::new(200, 400)).unwrap();
+
+        assert_eq!(features.nose_x, 0.0);
+        assert_eq!(features.nose_y, 0.5);
+        assert_eq!(features.mouth_x, 0.0);
+        assert_eq!(features.mouth_y, 1.0);
+        assert_eq!(features.roll_radians, 0.0);
+        assert_eq!(features.face_center_x, 0.25);
+        assert_eq!(features.face_center_y, 0.25);
+        assert_eq!(features.face_width, 0.5);
+    }
+
+    #[test]
+    fn rejects_degenerate_head_features() {
+        let mut face = detection(100.0, 100.0, 0.99);
+        face.landmarks = [Point2f::new(10.0, 10.0); LANDMARK_COUNT];
+        assert!(HeadFeatures::from_detection(&face, Size::new(200, 200))
+            .unwrap_err()
+            .to_string()
+            .contains("distinct"));
+        assert!(HeadFeatures::from_detection(&face, Size::new(0, 200)).is_err());
     }
 
     #[test]
