@@ -55,7 +55,9 @@ apt-get install -y \
   libopencv-core410 \
   libopencv-imgproc410 \
   libopencv-imgcodecs410 \
-  libopencv-videoio410
+  libopencv-videoio410 \
+  libopencv-dnn410 \
+  libopencv-objdetect410
 ```
 
 The build artifact is written to:
@@ -84,13 +86,25 @@ ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi probe \
 
 A successful probe prints the resolution and frame rate negotiated by OpenCV. Camera controls and supported V4L2 formats can be inspected separately with `v4l2-ctl --list-formats-ext`.
 
+## Face detection
+
+Run YuNet against 30 camera frames:
+
+```bash
+ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi detect \
+  --width 1280 \
+  --height 720 \
+  --frames 30
+```
+
+Each output line reports the number of faces, confidence, bounding box, and five facial landmarks. The largest face is treated as the primary user. The final line reports detection coverage and measured processing throughput.
+
 ## Planned commands
 
 ```text
-nexdesk-pi probe
 nexdesk-pi track
 nexdesk-pi calibrate left
 nexdesk-pi calibrate right
 ```
 
-The detector model, calibration format, attention state machine, and Bluetooth output will be added as separate, tested changes.
+The calibration format, attention state machine, and Bluetooth output will be added as separate, tested changes.

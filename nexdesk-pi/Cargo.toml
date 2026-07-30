@@ -9,4 +9,4 @@ license = "MIT"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 color-eyre = "0.6"
-opencv = { version = "0.100", default-features = false, features = ["clang-runtime", "videoio"] }
+opencv = { version = "0.100", default-features = false, features = ["clang-runtime", "dnn", "objdetect", "videoio"] }

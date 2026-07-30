@@ -10,7 +10,7 @@ SYSROOT="$CACHE_ROOT/sysroot"
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CRATE_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 ARTIFACT="$CRATE_DIR/target/$TARGET/release/nexdesk-pi"
-OPENCV_MODULES=(core imgproc imgcodecs videoio)
+OPENCV_MODULES=(core imgproc imgcodecs videoio dnn objdetect)
 
 require_command() {
     if ! command -v "$1" >/dev/null; then

@@ -2,7 +2,7 @@ use color_eyre::eyre::{bail, Result, WrapErr};
 use opencv::{
     core::Mat,
     prelude::{MatTraitConst, VideoCaptureTrait, VideoCaptureTraitConst},
-    videoio::{VideoCapture, CAP_ANY, CAP_PROP_FPS, CAP_PROP_FRAME_HEIGHT, CAP_PROP_FRAME_WIDTH},
+    videoio::{VideoCapture, CAP_PROP_FPS, CAP_PROP_FRAME_HEIGHT, CAP_PROP_FRAME_WIDTH, CAP_V4L2},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +22,55 @@ impl CameraConfig {
         if self.width == 0 || self.height == 0 {
             bail!("camera dimensions must be greater than zero");
         }
+        if self.width > i32::MAX as u32 || self.height > i32::MAX as u32 {
+            bail!("camera dimensions exceed OpenCV limits");
+        }
         if self.fps == 0 {
             bail!("camera frame rate must be greater than zero");
         }
         Ok(self)
+    }
+}
+
+pub struct Camera {
+    capture: VideoCapture,
+    device: i32,
+}
+
+impl Camera {
+    pub fn open(config: CameraConfig) -> Result<Self> {
+        let config = config.validate()?;
+        let mut capture = VideoCapture::new(config.device, CAP_V4L2)
+            .wrap_err_with(|| format!("failed to create camera device {}", config.device))?;
+
+        if !capture.is_opened()? {
+            bail!("camera device {} could not be opened", config.device);
+        }
+
+        capture.set(CAP_PROP_FRAME_WIDTH, f64::from(config.width))?;
+        capture.set(CAP_PROP_FRAME_HEIGHT, f64::from(config.height))?;
+        capture.set(CAP_PROP_FPS, f64::from(config.fps))?;
+
+        let mut camera = Self {
+            capture,
+            device: config.device,
+        };
+        for _ in 0..config.warmup_frames {
+            camera.read()?;
+        }
+        Ok(camera)
+    }
+
+    pub fn read(&mut self) -> Result<Mat> {
+        let mut frame = Mat::default();
+        if !self.capture.read(&mut frame)? || frame.empty() {
+            bail!("camera device {} returned an empty frame", self.device);
+        }
+        Ok(frame)
+    }
+
+    pub fn negotiated_fps(&self) -> Result<f64> {
+        Ok(self.capture.get(CAP_PROP_FPS)?)
     }
 }
 
@@ -38,34 +83,14 @@ pub struct ProbeReport {
 }
 
 pub fn probe(config: CameraConfig) -> Result<ProbeReport> {
-    let config = config.validate()?;
-    let mut capture = VideoCapture::new(config.device, CAP_ANY)
-        .wrap_err_with(|| format!("failed to create camera device {}", config.device))?;
-
-    if !capture.is_opened()? {
-        bail!("camera device {} could not be opened", config.device);
-    }
-
-    capture.set(CAP_PROP_FRAME_WIDTH, f64::from(config.width))?;
-    capture.set(CAP_PROP_FRAME_HEIGHT, f64::from(config.height))?;
-    capture.set(CAP_PROP_FPS, f64::from(config.fps))?;
-
-    let mut frame = Mat::default();
-    for _ in 0..config.warmup_frames {
-        if !capture.read(&mut frame)? {
-            bail!("camera device {} stopped during warmup", config.device);
-        }
-    }
-
-    if !capture.read(&mut frame)? || frame.empty() {
-        bail!("camera device {} returned an empty frame", config.device);
-    }
-
+    let mut camera = Camera::open(config)?;
+    let frame = camera.read()?;
     let size = frame.size()?;
+
     Ok(ProbeReport {
         width: size.width,
         height: size.height,
-        fps: capture.get(CAP_PROP_FPS)?,
+        fps: camera.negotiated_fps()?,
         channels: frame.channels(),
     })
 }
@@ -120,6 +145,19 @@ mod tests {
                 .to_string()
                 .contains("dimensions"));
         }
+    }
+
+    #[test]
+    fn rejects_dimensions_above_opencv_limits() {
+        let config = CameraConfig {
+            width: i32::MAX as u32 + 1,
+            ..valid_config()
+        };
+        assert!(config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("OpenCV limits"));
     }
 
     #[test]
