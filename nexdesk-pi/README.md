@@ -29,14 +29,20 @@ sudo pacman -S --needed \
   aarch64-linux-gnu-glibc
 ```
 
-The cross-build script installs an isolated Rust toolchain under the user cache directory and synchronizes a minimal OpenCV sysroot from the Pi. This ensures the binary is linked against the exact OpenCV ABI available on DietPi:
+Download the checksum-pinned YuNet model:
 
 ```bash
 cd nexdesk-pi
+scripts/download-models.sh
+```
+
+The cross-build script installs an isolated Rust toolchain under the user cache directory and synchronizes a minimal OpenCV sysroot from the Pi. This ensures the binary is linked against the exact OpenCV ABI available on DietPi:
+
+```bash
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/cross-build.sh
 ```
 
-Deploy the resulting binary:
+Deploy the resulting binary and model:
 
 ```bash
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/deploy.sh
