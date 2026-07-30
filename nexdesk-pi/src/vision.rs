@@ -3,6 +3,7 @@ use std::path::Path;
 use color_eyre::eyre::{bail, Result, WrapErr};
 use opencv::{
     core::{Mat, Point2f, Ptr, Rect2f, Size},
+    imgproc,
     objdetect::{FaceDetectorYN, FaceDetectorYNTrait},
     prelude::MatTraitConst,
 };
@@ -52,6 +53,17 @@ pub struct FaceDetection {
 impl FaceDetection {
     pub fn area(self) -> f32 {
         self.bounding_box.width.max(0.0) * self.bounding_box.height.max(0.0)
+    }
+
+    fn scale_coordinates(&mut self, factor: f32) {
+        self.bounding_box.x *= factor;
+        self.bounding_box.y *= factor;
+        self.bounding_box.width *= factor;
+        self.bounding_box.height *= factor;
+        for landmark in &mut self.landmarks {
+            landmark.x *= factor;
+            landmark.y *= factor;
+        }
     }
 }
 
@@ -187,6 +199,40 @@ impl YuNetDetector {
         self.detector.detect(frame, &mut faces)?;
         parse_faces(&faces)
     }
+
+    pub fn detect_resized(
+        &mut self,
+        frame: &Mat,
+        maximum_width: u32,
+    ) -> Result<Vec<FaceDetection>> {
+        if maximum_width == 0 || maximum_width > i32::MAX as u32 {
+            bail!("inference width must be within OpenCV limits");
+        }
+        if frame.empty() {
+            bail!("cannot detect faces in an empty frame");
+        }
+        if frame.cols() <= maximum_width as i32 {
+            return self.detect(frame);
+        }
+
+        let resize_factor = maximum_width as f64 / f64::from(frame.cols());
+        let resized_height = (f64::from(frame.rows()) * resize_factor).round() as i32;
+        let mut resized = Mat::default();
+        imgproc::resize(
+            frame,
+            &mut resized,
+            Size::new(maximum_width as i32, resized_height.max(1)),
+            0.0,
+            0.0,
+            imgproc::INTER_AREA,
+        )?;
+        let mut detections = self.detect(&resized)?;
+        let source_scale = (1.0 / resize_factor) as f32;
+        for detection in &mut detections {
+            detection.scale_coordinates(source_scale);
+        }
+        Ok(detections)
+    }
 }
 
 fn parse_faces(faces: &Mat) -> Result<Vec<FaceDetection>> {
@@ -280,6 +326,19 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("expected at least 15"));
+    }
+
+    #[test]
+    fn rescales_detection_coordinates() {
+        let mut face = FaceDetection {
+            bounding_box: Rect2f::new(10.0, 20.0, 30.0, 40.0),
+            landmarks: [Point2f::new(5.0, 6.0); LANDMARK_COUNT],
+            score: 0.95,
+        };
+        face.scale_coordinates(2.0);
+        assert_eq!(face.bounding_box, Rect2f::new(20.0, 40.0, 60.0, 80.0));
+        assert_eq!(face.landmarks[0], Point2f::new(10.0, 12.0));
+        assert_eq!(face.score, 0.95);
     }
 
     #[test]

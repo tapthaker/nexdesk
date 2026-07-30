@@ -94,8 +94,11 @@ Run YuNet against 30 camera frames:
 ssh root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi detect \
   --width 1280 \
   --height 720 \
+  --inference-width 640 \
   --frames 30
 ```
+
+Camera frames are downscaled to a maximum width of 640 for inference while preserving their aspect ratio. Detection coordinates are mapped back into the original camera frame. Use `--inference-width 1280` when maximum landmark resolution matters more than throughput.
 
 Each output line reports the number of faces, confidence, bounding box, five facial landmarks, and roll-corrected head features normalized by inter-eye distance. Face position and width are also normalized by frame dimensions. The largest face is treated as the primary user. The final line reports detection coverage and measured processing throughput.
 

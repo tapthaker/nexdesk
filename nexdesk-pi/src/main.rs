@@ -68,6 +68,10 @@ enum Command {
         #[arg(long, default_value = "30")]
         frames: NonZeroU32,
 
+        /// Maximum frame width passed to YuNet, preserving the camera aspect ratio.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+
         /// Path to the YuNet ONNX model.
         #[arg(long, default_value = DEFAULT_MODEL_PATH)]
         model: PathBuf,
@@ -89,14 +93,20 @@ fn main() -> Result<()> {
         Command::Detect {
             camera,
             frames,
+            inference_width,
             model,
-        } => detect(camera, frames, model)?,
+        } => detect(camera, frames, inference_width, model)?,
     }
 
     Ok(())
 }
 
-fn detect(camera_args: CameraArgs, frames: NonZeroU32, model: PathBuf) -> Result<()> {
+fn detect(
+    camera_args: CameraArgs,
+    frames: NonZeroU32,
+    inference_width: NonZeroU32,
+    model: PathBuf,
+) -> Result<()> {
     let mut camera = Camera::open(camera_args.into())?;
     let mut detector = YuNetDetector::load(
         &model,
@@ -109,7 +119,7 @@ fn detect(camera_args: CameraArgs, frames: NonZeroU32, model: PathBuf) -> Result
 
     for frame_number in 1..=frames.get() {
         let frame = camera.read()?;
-        let detections = detector.detect(&frame)?;
+        let detections = detector.detect_resized(&frame, inference_width.get())?;
         total_faces += detections.len();
         if let Some(face) = primary_face(&detections) {
             frames_with_faces += 1;
@@ -149,8 +159,9 @@ fn detect(camera_args: CameraArgs, frames: NonZeroU32, model: PathBuf) -> Result
 
     let elapsed_seconds = started.elapsed().as_secs_f64();
     println!(
-        "summary frames={} frames_with_faces={frames_with_faces} total_faces={total_faces} elapsed_seconds={elapsed_seconds:.3} processing_fps={:.2}",
+        "summary frames={} inference_width={} frames_with_faces={frames_with_faces} total_faces={total_faces} elapsed_seconds={elapsed_seconds:.3} processing_fps={:.2}",
         frames,
+        inference_width,
         f64::from(frames.get()) / elapsed_seconds
     );
     Ok(())
@@ -190,8 +201,14 @@ mod tests {
     fn parses_detect_defaults() {
         let cli = Cli::try_parse_from(["nexdesk-pi", "detect"]).unwrap();
         match cli.command {
-            Command::Detect { frames, model, .. } => {
+            Command::Detect {
+                frames,
+                inference_width,
+                model,
+                ..
+            } => {
                 assert_eq!(frames.get(), 30);
+                assert_eq!(inference_width.get(), 640);
                 assert_eq!(model, PathBuf::from(DEFAULT_MODEL_PATH));
             }
             Command::Probe { .. } => panic!("expected detect command"),
