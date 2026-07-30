@@ -7,8 +7,10 @@ use opencv::{
     objdetect::{FaceDetectorYN, FaceDetectorYNTrait},
     prelude::MatTraitConst,
 };
+use serde::{Deserialize, Serialize};
 
 pub const LANDMARK_COUNT: usize = 5;
+pub const HEAD_FEATURE_COUNT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorConfig {
@@ -75,7 +77,7 @@ pub fn primary_face(detections: &[FaceDetection]) -> Option<&FaceDetection> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HeadFeatures {
     /// Nose position along the eye line, relative to the eye midpoint and distance.
     pub nose_x: f32,
@@ -92,6 +94,32 @@ pub struct HeadFeatures {
 }
 
 impl HeadFeatures {
+    pub fn to_array(self) -> [f32; HEAD_FEATURE_COUNT] {
+        [
+            self.nose_x,
+            self.nose_y,
+            self.mouth_x,
+            self.mouth_y,
+            self.roll_radians,
+            self.face_center_x,
+            self.face_center_y,
+            self.face_width,
+        ]
+    }
+
+    pub fn from_array(values: [f32; HEAD_FEATURE_COUNT]) -> Self {
+        Self {
+            nose_x: values[0],
+            nose_y: values[1],
+            mouth_x: values[2],
+            mouth_y: values[3],
+            roll_radians: values[4],
+            face_center_x: values[5],
+            face_center_y: values[6],
+            face_width: values[7],
+        }
+    }
+
     pub fn from_detection(face: &FaceDetection, frame_size: Size) -> Result<Self> {
         if frame_size.width <= 0 || frame_size.height <= 0 {
             bail!("frame dimensions must be greater than zero");

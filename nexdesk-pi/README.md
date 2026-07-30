@@ -102,12 +102,23 @@ Camera frames are downscaled to a maximum width of 640 for inference while prese
 
 Each output line reports the number of faces, confidence, bounding box, five facial landmarks, and roll-corrected head features normalized by inter-eye distance. Face position and width are also normalized by frame dimensions. The largest face is treated as the primary user. The final line reports detection coverage and measured processing throughput.
 
+## Display calibration
+
+Calibrate each display from the normal seated position. After the three-second settling period, continue looking naturally near the center of the named display until collection finishes:
+
+```bash
+ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate left \
+  --width 1280 --height 720
+ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate right \
+  --width 1280 --height 720
+```
+
+Each command collects 60 valid face samples and creates or replaces that display's profile in `/var/lib/nexdesk/calibration.json`. Labels may be any stable display names up to 64 bytes. The file contains the sample mean and standard deviation for all normalized head features and is installed atomically.
+
 ## Planned commands
 
 ```text
 nexdesk-pi track
-nexdesk-pi calibrate left
-nexdesk-pi calibrate right
 ```
 
-The calibration format, attention state machine, and Bluetooth output will be added as separate, tested changes.
+The attention state machine and Bluetooth output will be added as separate, tested changes.

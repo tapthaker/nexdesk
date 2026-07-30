@@ -1,16 +1,25 @@
+mod calibration;
 mod camera;
 mod vision;
 
-use std::{num::NonZeroU32, path::PathBuf, time::Instant};
+use std::{
+    io::{self, Write},
+    num::NonZeroU32,
+    path::PathBuf,
+    thread,
+    time::{Duration, Instant},
+};
 
+use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{bail, Result};
 use opencv::{core::Size, prelude::MatTraitConst};
 use vision::{primary_face, DetectorConfig, HeadFeatures, YuNetDetector};
 
 const DEFAULT_MODEL_PATH: &str =
     "/usr/local/share/nexdesk/models/face_detection_yunet_2023mar.onnx";
+const DEFAULT_CALIBRATION_PATH: &str = "/var/lib/nexdesk/calibration.json";
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -76,6 +85,35 @@ enum Command {
         #[arg(long, default_value = DEFAULT_MODEL_PATH)]
         model: PathBuf,
     },
+
+    /// Capture a labeled head-feature profile while looking at one display.
+    Calibrate {
+        /// Stable display name, such as left, center, or right.
+        label: String,
+
+        #[command(flatten)]
+        camera: CameraArgs,
+
+        /// Number of valid face samples to collect.
+        #[arg(long, default_value = "60")]
+        samples: NonZeroU32,
+
+        /// Seconds to wait before collecting samples.
+        #[arg(long, default_value_t = 3)]
+        settle_seconds: u64,
+
+        /// Maximum frame width passed to YuNet.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+
+        /// Path to the YuNet ONNX model.
+        #[arg(long, default_value = DEFAULT_MODEL_PATH)]
+        model: PathBuf,
+
+        /// Calibration JSON file to create or update.
+        #[arg(long, default_value = DEFAULT_CALIBRATION_PATH)]
+        output: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -96,6 +134,23 @@ fn main() -> Result<()> {
             inference_width,
             model,
         } => detect(camera, frames, inference_width, model)?,
+        Command::Calibrate {
+            label,
+            camera,
+            samples,
+            settle_seconds,
+            inference_width,
+            model,
+            output,
+        } => calibrate(
+            label,
+            camera,
+            samples,
+            settle_seconds,
+            inference_width,
+            model,
+            output,
+        )?,
     }
 
     Ok(())
@@ -167,6 +222,65 @@ fn detect(
     Ok(())
 }
 
+fn calibrate(
+    label: String,
+    camera_args: CameraArgs,
+    sample_count: NonZeroU32,
+    settle_seconds: u64,
+    inference_width: NonZeroU32,
+    model: PathBuf,
+    output: PathBuf,
+) -> Result<()> {
+    validate_label(&label)?;
+    let mut camera = Camera::open(camera_args.into())?;
+    let mut detector = YuNetDetector::load(
+        &model,
+        Size::new(camera_args.width as i32, camera_args.height as i32),
+        DetectorConfig::default(),
+    )?;
+
+    println!("Look steadily at display '{label}'. Collection starts in {settle_seconds} seconds.");
+    io::stdout().flush()?;
+    thread::sleep(Duration::from_secs(settle_seconds));
+
+    let required_samples = sample_count.get() as usize;
+    let maximum_attempts = sample_count.get().saturating_mul(5);
+    let mut samples = Vec::with_capacity(required_samples);
+    for attempt in 1..=maximum_attempts {
+        let frame = camera.read()?;
+        let detections = detector.detect_resized(&frame, inference_width.get())?;
+        if let Some(face) = primary_face(&detections) {
+            samples.push(HeadFeatures::from_detection(face, frame.size()?)?);
+            if samples.len() % 10 == 0 || samples.len() == required_samples {
+                println!(
+                    "calibration label={label} samples={}/{required_samples}",
+                    samples.len()
+                );
+            }
+            if samples.len() == required_samples {
+                break;
+            }
+        }
+        if attempt == maximum_attempts {
+            bail!(
+                "collected only {} of {required_samples} face samples after {maximum_attempts} frames",
+                samples.len()
+            );
+        }
+    }
+
+    let profile = CalibrationProfile::from_samples(label.clone(), &samples)?;
+    let mut calibration = CalibrationSet::load(&output)?;
+    calibration.upsert(profile);
+    calibration.save(&output)?;
+    println!(
+        "saved calibration label={label} samples={} path={}",
+        samples.len(),
+        output.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,7 +307,7 @@ mod tests {
                     }
                 );
             }
-            Command::Detect { .. } => panic!("expected probe command"),
+            _ => panic!("expected probe command"),
         }
     }
 
@@ -211,7 +325,29 @@ mod tests {
                 assert_eq!(inference_width.get(), 640);
                 assert_eq!(model, PathBuf::from(DEFAULT_MODEL_PATH));
             }
-            Command::Probe { .. } => panic!("expected detect command"),
+            _ => panic!("expected detect command"),
+        }
+    }
+
+    #[test]
+    fn parses_calibration_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "calibrate", "left"]).unwrap();
+        match cli.command {
+            Command::Calibrate {
+                label,
+                samples,
+                settle_seconds,
+                inference_width,
+                output,
+                ..
+            } => {
+                assert_eq!(label, "left");
+                assert_eq!(samples.get(), 60);
+                assert_eq!(settle_seconds, 3);
+                assert_eq!(inference_width.get(), 640);
+                assert_eq!(output, PathBuf::from(DEFAULT_CALIBRATION_PATH));
+            }
+            _ => panic!("expected calibrate command"),
         }
     }
 
