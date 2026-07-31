@@ -134,7 +134,7 @@ Present the Pi as a Bluetooth Classic keyboard using BlueZ and the controller's 
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/install-hid-service.sh
 ```
 
-BlueZ's Classic `input` plugin normally owns the standard HID PSMs. The installer disables only that plugin; the separate BLE HOG profile remains enabled to receive the SliceMK. The deployed split-radio layout uses built-in `hci0` for virtual HID output and a TP-Link UB500 at `hci1` for SliceMK input, avoiding onboard Wi-Fi/Bluetooth coexistence failures.
+BlueZ's Classic `input` plugin normally owns the standard HID PSMs. The installer disables only that plugin; the separate BLE HOG profile remains enabled to receive the SliceMK. The split-radio layout uses the built-in controller at `88:A2:9E:5E:6D:88` for virtual HID output and the TP-Link UB500 at `6C:4C:BC:B5:44:FE` for SliceMK input, avoiding onboard Wi-Fi/Bluetooth coexistence failures. Linux may swap their `hci0`/`hci1` names after a reboot, so the persistent service selects the output controller by its permanent address and resolves the current `hciN` name at startup.
 
 The persistent service starts with discovery and new pairing disabled. Open an explicit three-minute pairing window when adding a computer:
 

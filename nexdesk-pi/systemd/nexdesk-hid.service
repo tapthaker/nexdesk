@@ -5,7 +5,7 @@ Requires=bluetooth.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/nexdesk-pi route --width 1920 --height 1080 --inference-width 640 --sample-interval-ms 200 --dwell-ms 200 --cooldown-ms 300 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56
+ExecStart=/usr/local/bin/nexdesk-pi route --adapter 88:A2:9E:5E:6D:88 --width 1920 --height 1080 --inference-width 640 --sample-interval-ms 200 --dwell-ms 200 --cooldown-ms 300 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56
 Restart=on-failure
 RestartSec=3
 

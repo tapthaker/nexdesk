@@ -187,7 +187,7 @@ enum Command {
 
     /// Present the Pi as a Bluetooth Classic HID keyboard.
     HidServer {
-        /// BlueZ adapter name.
+        /// BlueZ adapter name or permanent Bluetooth address.
         #[arg(long, default_value = "hci0")]
         adapter: String,
 

@@ -66,13 +66,53 @@ fn serve_with_routing(options: ServerOptions, routing: Option<RoutingOptions>) -
         .block_on(serve_async(options, routing))
 }
 
+fn select_adapter_name<'a>(selector: &str, adapters: &'a [(String, Address)]) -> Option<&'a str> {
+    if let Some((name, _)) = adapters.iter().find(|(name, _)| name == selector) {
+        return Some(name);
+    }
+    let address = selector.parse::<Address>().ok()?;
+    adapters
+        .iter()
+        .find(|(_, candidate)| *candidate == address)
+        .map(|(name, _)| name.as_str())
+}
+
+async fn resolve_adapter_name(session: &bluer::Session, selector: &str) -> Result<String> {
+    let mut adapters = Vec::new();
+    for name in session
+        .adapter_names()
+        .await
+        .wrap_err("failed to enumerate Bluetooth adapters")?
+    {
+        let adapter = session
+            .adapter(&name)
+            .wrap_err_with(|| format!("Bluetooth adapter {name:?} disappeared"))?;
+        let address = adapter
+            .address()
+            .await
+            .wrap_err_with(|| format!("failed to read Bluetooth adapter {name:?} address"))?;
+        adapters.push((name, address));
+    }
+    select_adapter_name(selector, &adapters)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            let available = adapters
+                .iter()
+                .map(|(name, address)| format!("{name} ({address})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eyre!("Bluetooth adapter {selector:?} is unavailable; available adapters: {available}")
+        })
+}
+
 async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) -> Result<()> {
     let session = bluer::Session::new()
         .await
         .wrap_err("failed to connect to BlueZ")?;
+    let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
     let adapter = session
-        .adapter(&options.adapter)
-        .wrap_err_with(|| format!("Bluetooth adapter {:?} is unavailable", options.adapter))?;
+        .adapter(&adapter_name)
+        .wrap_err_with(|| format!("Bluetooth adapter {adapter_name:?} is unavailable"))?;
     adapter
         .set_powered(true)
         .await
@@ -141,13 +181,13 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
             .wrap_err("failed to make the HID keyboard discoverable")?;
         println!(
             "bluetooth-hid adapter={} address={} alias={:?} pairing_seconds={}",
-            options.adapter,
+            adapter_name,
             address,
             options.alias,
             window.as_secs()
         );
         let pairing_adapter = adapter.clone();
-        let pairing_adapter_name = options.adapter.clone();
+        let pairing_adapter_name = adapter_name.clone();
         tokio::spawn(async move {
             tokio::time::sleep(window).await;
             let _ = pairing_adapter.set_discoverable(false).await;
@@ -166,11 +206,11 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
             .wrap_err("failed to disable Bluetooth pairing")?;
         println!(
             "bluetooth-hid adapter={} address={} alias={:?} pairing=disabled",
-            options.adapter, address, options.alias
+            adapter_name, address, options.alias
         );
     }
     // Profile and adapter property changes make BlueZ recalculate the class.
-    set_device_class(&options.adapter)?;
+    set_device_class(&adapter_name)?;
     println!(
         "bluetooth-hid listening control_psm=0x{HID_CONTROL_PSM:04x} interrupt_psm=0x{HID_INTERRUPT_PSM:04x}"
     );
@@ -635,6 +675,20 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_adapter_by_stable_address_after_hci_names_swap() {
+        let adapters = vec![
+            ("hci0".to_owned(), "6C:4C:BC:B5:44:FE".parse().unwrap()),
+            ("hci1".to_owned(), "88:A2:9E:5E:6D:88".parse().unwrap()),
+        ];
+        assert_eq!(
+            select_adapter_name("88:A2:9E:5E:6D:88", &adapters),
+            Some("hci1")
+        );
+        assert_eq!(select_adapter_name("hci0", &adapters), Some("hci0"));
+        assert_eq!(select_adapter_name("hci9", &adapters), None);
+    }
 
     #[test]
     fn service_record_contains_hid_channels_and_descriptor() {
