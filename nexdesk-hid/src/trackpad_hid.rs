@@ -231,6 +231,11 @@ enum SourceEvent {
     Disconnected,
 }
 
+enum InboundSourceChannel {
+    Control(SeqPacket),
+    Interrupt(SeqPacket),
+}
+
 struct PeerChannel {
     id: u64,
     packets: mpsc::UnboundedSender<Vec<u8>>,
@@ -266,13 +271,16 @@ async fn serve_routing_loop(
     println!("trackpad-route selected={selected} state=initial");
 
     let connection_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let trackpad_address = options.trackpad;
     let (source_event_tx, mut source_event_rx) = mpsc::unbounded_channel();
     let (source_tx, source_rx) = watch::channel::<Option<PhysicalSender>>(None);
+    let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
     tokio::spawn(maintain_physical_trackpad(
         local_address,
-        options.trackpad,
+        trackpad_address,
         source_event_tx,
         source_tx,
+        inbound_source_rx,
         connection_gate.clone(),
     ));
 
@@ -297,19 +305,29 @@ async fn serve_routing_loop(
         tokio::select! {
             result = control.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad control connection")?;
-                tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone()));
+                if peer.addr == trackpad_address {
+                    println!("trackpad-source peer={} channel=control direction=inbound state=connected", peer.addr);
+                    let _ = inbound_source_tx.send(InboundSourceChannel::Control(socket));
+                } else {
+                    tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone()));
+                }
             }
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad interrupt connection")?;
-                let peer = peer.addr.to_string();
-                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
-                let (packet_tx, packet_rx) = mpsc::unbounded_channel();
-                peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
-                let disconnected_tx = peer_event_tx.clone();
-                tokio::spawn(async move {
-                    handle_routed_interrupt(socket, peer.clone(), packet_rx).await;
-                    let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
-                });
+                if peer.addr == trackpad_address {
+                    println!("trackpad-source peer={} channel=interrupt direction=inbound state=connected", peer.addr);
+                    let _ = inbound_source_tx.send(InboundSourceChannel::Interrupt(socket));
+                } else {
+                    let peer = peer.addr.to_string();
+                    let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                    let (packet_tx, packet_rx) = mpsc::unbounded_channel();
+                    peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
+                    let disconnected_tx = peer_event_tx.clone();
+                    tokio::spawn(async move {
+                        handle_routed_interrupt(socket, peer.clone(), packet_rx).await;
+                        let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
+                    });
+                }
             }
             event = peer_event_rx.recv() => match event {
                 Some(PeerEvent::Connected { address, id, packets }) => {
@@ -401,13 +419,20 @@ async fn maintain_physical_trackpad(
     trackpad_address: Address,
     events: mpsc::UnboundedSender<SourceEvent>,
     source_tx: watch::Sender<Option<PhysicalSender>>,
+    mut inbound: mpsc::UnboundedReceiver<InboundSourceChannel>,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = trackpad_address.to_string();
     loop {
-        let connection = {
-            let _guard = connection_gate.lock().await;
-            connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium)).await
+        let connection = match receive_inbound_source(&mut inbound).await {
+            Some(connection) => {
+                println!("trackpad-source peer={peer} channels=control,interrupt direction=inbound state=connected");
+                Ok(connection)
+            }
+            None => {
+                let _guard = connection_gate.lock().await;
+                connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium)).await
+            }
         };
         match connection {
             Ok((control, interrupt)) => match enable_multitouch(&control).await {
@@ -432,6 +457,28 @@ async fn maintain_physical_trackpad(
             return;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn receive_inbound_source(
+    inbound: &mut mpsc::UnboundedReceiver<InboundSourceChannel>,
+) -> Option<(SeqPacket, SeqPacket)> {
+    let deadline = tokio::time::sleep(Duration::from_secs(1));
+    tokio::pin!(deadline);
+    let mut control = None;
+    let mut interrupt = None;
+    loop {
+        tokio::select! {
+            channel = inbound.recv() => match channel {
+                Some(InboundSourceChannel::Control(socket)) => control = Some(socket),
+                Some(InboundSourceChannel::Interrupt(socket)) => interrupt = Some(socket),
+                None => return None,
+            },
+            _ = &mut deadline => return None,
+        }
+        if control.is_some() && interrupt.is_some() {
+            return Some((control.take().unwrap(), interrupt.take().unwrap()));
+        }
     }
 }
 
