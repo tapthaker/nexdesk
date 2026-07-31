@@ -39,6 +39,10 @@ enum Command {
         #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
         name: String,
 
+        /// Apple Magic Trackpad Bluetooth address.
+        #[arg(long)]
+        trackpad: Address,
+
         /// Bluetooth address selected by Command/Super+[.
         #[arg(long)]
         left_host: Address,
@@ -95,6 +99,7 @@ fn main() -> Result<()> {
             alias,
             device,
             name,
+            trackpad,
             left_host,
             right_host,
             selected,
@@ -107,6 +112,7 @@ fn main() -> Result<()> {
             RoutingOptions {
                 destinations: destinations(left_host, right_host),
                 selected,
+                trackpad,
                 input: CaptureOptions { device, name },
             },
         )?,
@@ -163,6 +169,8 @@ mod tests {
         let cli = Cli::try_parse_from([
             "nexdesk-hid",
             "route",
+            "--trackpad",
+            "00:81:2A:90:96:9A",
             "--left-host",
             "E8:BF:B8:59:59:06",
             "--right-host",
@@ -173,6 +181,7 @@ mod tests {
             Command::Route {
                 adapter,
                 name,
+                trackpad,
                 left_host,
                 right_host,
                 selected,
@@ -180,6 +189,7 @@ mod tests {
             } => {
                 assert_eq!(adapter, "hci0");
                 assert_eq!(name, DEFAULT_KEYBOARD_NAME);
+                assert_eq!(trackpad.to_string(), "00:81:2A:90:96:9A");
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
                 assert_eq!(selected, "left");

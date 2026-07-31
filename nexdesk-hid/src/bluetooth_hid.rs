@@ -18,18 +18,22 @@ use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
 
 use crate::{
-    hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
+    hid::{
+        KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR, TRACKPAD_ENABLE_MULTITOUCH,
+        TRACKPAD_RELEASE_PACKET, TRACKPAD_REPORT_DESCRIPTOR,
+    },
     input::{self, CaptureOptions},
-    routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
+    routing::{Destination, KeyRouting, KeyboardRouter, RouteAction, RouteReason},
 };
 
 // BlueZ's input plugin already owns the standard HID profile UUID because it
 // receives the physical keyboard. A private registration UUID lets the same
 // daemon publish our manual SDP record, whose service class remains standard HID.
 const PROFILE_REGISTRATION_UUID: Uuid = Uuid::from_u128(0x4e65_7864_6573_6b2d_4849_442d_5052_4f46);
+const PNP_REGISTRATION_UUID: Uuid = Uuid::from_u128(0x4e65_7864_6573_6b2d_504e_502d_5052_4f46);
 const HID_CONTROL_PSM: u16 = 0x0011;
 const HID_INTERRUPT_PSM: u16 = 0x0013;
-const KEYBOARD_DEVICE_CLASS: &str = "0x002540";
+const COMPOSITE_INPUT_DEVICE_CLASS: &str = "0x0025C0";
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -40,6 +44,7 @@ pub struct ServerOptions {
 pub struct RoutingOptions {
     pub destinations: Vec<Destination>,
     pub selected: String,
+    pub trackpad: Address,
     pub input: CaptureOptions,
 }
 
@@ -122,6 +127,15 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         })
         .await
         .wrap_err("failed to register the Bluetooth pairing agent")?;
+    let _pnp_profile = session
+        .register_profile(Profile {
+            uuid: PNP_REGISTRATION_UUID,
+            name: Some("Apple Magic Trackpad identity".to_owned()),
+            service_record: Some(pnp_service_record()),
+            ..Default::default()
+        })
+        .await
+        .wrap_err("failed to register the Magic Trackpad PnP identity")?;
     let _profile = session
         .register_profile(Profile {
             uuid: PROFILE_REGISTRATION_UUID,
@@ -249,18 +263,20 @@ enum RouterEvent {
     Key { code: u16, value: i32 },
     InputConnected,
     InputDisconnected(String),
+    TrackpadPacket(Vec<u8>),
+    TrackpadDisconnected,
 }
 
 struct PeerChannel {
     id: u64,
-    reports: mpsc::UnboundedSender<KeyboardReport>,
+    reports: mpsc::UnboundedSender<Vec<u8>>,
 }
 
 enum PeerEvent {
     Connected {
         address: String,
         id: u64,
-        reports: mpsc::UnboundedSender<KeyboardReport>,
+        reports: mpsc::UnboundedSender<Vec<u8>>,
     },
     Disconnected {
         address: String,
@@ -329,6 +345,14 @@ async fn serve_routing_loop(
             }
         })
         .wrap_err("failed to start the keyboard input thread")?;
+
+    let trackpad_address = options.trackpad;
+    let trackpad_event_tx = event_tx.clone();
+    tokio::spawn(maintain_trackpad(
+        local_address,
+        trackpad_address,
+        trackpad_event_tx,
+    ));
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
     let next_connection_id = Arc::new(AtomicU64::new(1));
@@ -399,6 +423,21 @@ async fn serve_routing_loop(
                     }
                     eprintln!("keyboard-route input=waiting error={error}");
                 }
+                Some(RouterEvent::TrackpadPacket(packet)) => {
+                    if let Some(address) = router.selected_address() {
+                        dispatch_packet(&mut peers, address, packet, "trackpad");
+                    }
+                }
+                Some(RouterEvent::TrackpadDisconnected) => {
+                    if let Some(address) = router.selected_address() {
+                        dispatch_packet(
+                            &mut peers,
+                            address,
+                            TRACKPAD_RELEASE_PACKET.to_vec(),
+                            "trackpad-release",
+                        );
+                    }
+                }
                 None => bail!("keyboard routing event source stopped unexpectedly"),
             },
             result = tokio::signal::ctrl_c() => {
@@ -408,6 +447,83 @@ async fn serve_routing_loop(
             }
         }
     }
+}
+
+async fn maintain_trackpad(
+    local_address: Address,
+    trackpad_address: Address,
+    events: mpsc::UnboundedSender<RouterEvent>,
+) {
+    let trackpad = trackpad_address.to_string();
+    loop {
+        match connect_hid_host(local_address, trackpad_address).await {
+            Ok((control, interrupt)) => {
+                if let Err(error) = enable_trackpad_multitouch(&control).await {
+                    eprintln!(
+                        "trackpad peer={trackpad} state=initialization-failed error={error:#}"
+                    );
+                } else {
+                    println!("trackpad peer={trackpad} mode=native-multitouch state=connected");
+                    let mut control_buffer = [0_u8; 64];
+                    let mut interrupt_buffer = [0_u8; 512];
+                    loop {
+                        tokio::select! {
+                            result = interrupt.recv(&mut interrupt_buffer) => match result {
+                                Ok(0) => break,
+                                Ok(length) => {
+                                    let packet = interrupt_buffer[..length].to_vec();
+                                    if events.send(RouterEvent::TrackpadPacket(packet)).is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(error) => {
+                                    eprintln!("trackpad peer={trackpad} channel=interrupt error={error}");
+                                    break;
+                                }
+                            },
+                            result = control.recv(&mut control_buffer) => match result {
+                                Ok(0) => break,
+                                Ok(length) => println!(
+                                    "trackpad peer={trackpad} channel=control received={:02x?}",
+                                    &control_buffer[..length]
+                                ),
+                                Err(error) => {
+                                    eprintln!("trackpad peer={trackpad} channel=control error={error}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("trackpad peer={trackpad} state=retry error={error:#}");
+            }
+        }
+        if events.send(RouterEvent::TrackpadDisconnected).is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+async fn enable_trackpad_multitouch(control: &SeqPacket) -> Result<()> {
+    control
+        .send(TRACKPAD_ENABLE_MULTITOUCH)
+        .await
+        .wrap_err("failed to send the native multitouch feature report")?;
+    let mut response = [0_u8; 16];
+    let length = tokio::time::timeout(Duration::from_secs(2), control.recv(&mut response))
+        .await
+        .wrap_err("timed out enabling native multitouch reports")?
+        .wrap_err("failed to receive the native multitouch handshake")?;
+    if response[..length] != [0x00] {
+        bail!(
+            "trackpad rejected native multitouch mode: {:02x?}",
+            &response[..length]
+        );
+    }
+    Ok(())
 }
 
 async fn maintain_outbound_host(
@@ -484,19 +600,40 @@ async fn connect_hid_host(
 }
 
 fn dispatch(peers: &mut BTreeMap<String, PeerChannel>, action: RouteAction) {
-    let Some(peer) = peers.get(&action.address) else {
-        eprintln!(
-            "keyboard-route destination={} reason={:?} state=unavailable",
-            action.address, action.reason
+    let address = action.address;
+    let reason = action.reason;
+    if matches!(
+        reason,
+        RouteReason::HandoffRelease | RouteReason::DestinationInitialize
+    ) {
+        dispatch_packet(
+            peers,
+            &address,
+            TRACKPAD_RELEASE_PACKET.to_vec(),
+            "trackpad-handoff",
         );
+    }
+    dispatch_packet(
+        peers,
+        &address,
+        action.report.interrupt_packet().to_vec(),
+        &format!("keyboard-{reason:?}"),
+    );
+}
+
+fn dispatch_packet(
+    peers: &mut BTreeMap<String, PeerChannel>,
+    address: &str,
+    packet: Vec<u8>,
+    source: &str,
+) {
+    let Some(peer) = peers.get(address) else {
+        eprintln!("hid-route destination={address} source={source} state=unavailable");
         return;
     };
-    if peer.reports.send(action.report).is_err() {
-        peers.remove(&action.address);
-        eprintln!(
-            "keyboard-route destination={} reason={:?} state=disconnected",
-            action.address, action.reason
-        );
+    if peer.reports.send(packet).is_err() {
+        peers.remove(address);
+        eprintln!("hid-route destination={address} source={source} state=disconnected");
     }
 }
 
@@ -508,8 +645,16 @@ async fn handle_control(socket: SeqPacket, peer: String) {
             Ok(length) => {
                 let packet = &buffer[..length];
                 println!("bluetooth-hid peer={peer} channel=control received={packet:02x?}");
-                if matches!(packet.first(), Some(0x70 | 0x71)) {
-                    let _ = socket.send(&[0x00]).await;
+                match packet {
+                    [0x43, 0xf1, ..] => {
+                        let _ = socket.send(&[0xa3, 0xf1, 0x02, 0x01]).await;
+                    }
+                    [transaction, ..]
+                        if matches!(*transaction, 0x70 | 0x71) || transaction & 0xf0 == 0x50 =>
+                    {
+                        let _ = socket.send(&[0x00]).await;
+                    }
+                    _ => {}
                 }
             }
             Err(error) => {
@@ -545,7 +690,7 @@ async fn handle_interrupt(socket: SeqPacket, peer: String) {
 async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
-    mut reports: mpsc::UnboundedReceiver<KeyboardReport>,
+    mut reports: mpsc::UnboundedReceiver<Vec<u8>>,
 ) {
     let release_report = KeyboardReport::default().interrupt_packet();
     if let Err(error) = socket.send(&release_report).await {
@@ -566,7 +711,7 @@ async fn handle_routed_interrupt(
             },
             report = reports.recv() => match report {
                 Some(report) => {
-                    if let Err(error) = socket.send(&report.interrupt_packet()).await {
+                    if let Err(error) = socket.send(&report).await {
                         eprintln!("bluetooth-hid peer={peer} channel=interrupt send_error={error}");
                         break;
                     }
@@ -588,19 +733,22 @@ fn log_interrupt_input(peer: &str, packet: &[u8]) {
 
 fn set_device_class(adapter: &str) -> Result<()> {
     let status = Command::new("hciconfig")
-        .args([adapter, "class", KEYBOARD_DEVICE_CLASS])
+        .args([adapter, "class", COMPOSITE_INPUT_DEVICE_CLASS])
         .status()
         .wrap_err("failed to run hciconfig; install the BlueZ utilities")?;
     if !status.success() {
-        bail!("hciconfig failed to set {adapter} device class to {KEYBOARD_DEVICE_CLASS}");
+        bail!("hciconfig failed to set {adapter} device class to {COMPOSITE_INPUT_DEVICE_CLASS}");
     }
     Ok(())
 }
 
 fn service_record(product: &str) -> String {
     let product = xml_escape(product);
-    let descriptor = KEYBOARD_REPORT_DESCRIPTOR
+    // Keep Apple's descriptor first so host-specific descriptor fixups retain
+    // the offsets used by the native Magic Trackpad driver.
+    let descriptor = TRACKPAD_REPORT_DESCRIPTOR
         .iter()
+        .chain(KEYBOARD_REPORT_DESCRIPTOR)
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>();
     format!(
@@ -619,11 +767,11 @@ fn service_record(product: &str) -> String {
     <sequence><uuid value="0x0011" /></sequence>
   </sequence></sequence></attribute>
   <attribute id="0x0100"><text value="{product}" /></attribute>
-  <attribute id="0x0101"><text value="Manual Bluetooth keyboard switch" /></attribute>
-  <attribute id="0x0102"><text value="Nexdesk" /></attribute>
+  <attribute id="0x0101"><text value="Keyboard and native Magic Trackpad proxy" /></attribute>
+  <attribute id="0x0102"><text value="Apple Inc." /></attribute>
   <attribute id="0x0200"><uint16 value="0x0100" /></attribute>
   <attribute id="0x0201"><uint16 value="0x0111" /></attribute>
-  <attribute id="0x0202"><uint8 value="0x40" /></attribute>
+  <attribute id="0x0202"><uint8 value="0xC0" /></attribute>
   <attribute id="0x0203"><uint8 value="0x00" /></attribute>
   <attribute id="0x0204"><boolean value="true" /></attribute>
   <attribute id="0x0205"><boolean value="true" /></attribute>
@@ -637,6 +785,27 @@ fn service_record(product: &str) -> String {
   <attribute id="0x0210"><uint16 value="0x0320" /></attribute>
 </record>"#
     )
+}
+
+fn pnp_service_record() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8" ?>
+<record>
+  <attribute id="0x0001"><sequence><uuid value="0x1200" /></sequence></attribute>
+  <attribute id="0x0004"><sequence>
+    <sequence><uuid value="0x0100" /><uint16 value="0x0001" /></sequence>
+    <sequence><uuid value="0x0001" /></sequence>
+  </sequence></attribute>
+  <attribute id="0x0005"><sequence><uuid value="0x1002" /></sequence></attribute>
+  <attribute id="0x0006"><sequence><uint16 value="0x656E" /><uint16 value="0x006A" /><uint16 value="0x0100" /></sequence></attribute>
+  <attribute id="0x0009"><sequence><sequence><uuid value="0x1200" /><uint16 value="0x0103" /></sequence></sequence></attribute>
+  <attribute id="0x0200"><uint16 value="0x0103" /></attribute>
+  <attribute id="0x0201"><uint16 value="0x004C" /></attribute>
+  <attribute id="0x0202"><uint16 value="0x0265" /></attribute>
+  <attribute id="0x0203"><uint16 value="0x0318" /></attribute>
+  <attribute id="0x0204"><boolean value="true" /></attribute>
+  <attribute id="0x0205"><uint16 value="0x0001" /></attribute>
+</record>"#
+        .to_owned()
 }
 
 fn xml_escape(value: &str) -> String {
@@ -671,8 +840,13 @@ mod tests {
         let record = service_record("Nexdesk Keyboard");
         assert!(record.contains("0x0011"));
         assert!(record.contains("0x0013"));
+        assert!(record.contains("05010902A1018502"));
         assert!(record.contains("05010906A1018501"));
+        assert!(record.find("05010902A1018502") < record.find("05010906A1018501"));
         assert!(record.contains("Nexdesk Keyboard"));
+        let pnp = pnp_service_record();
+        assert!(pnp.contains("0x004C"));
+        assert!(pnp.contains("0x0265"));
     }
 
     #[test]
