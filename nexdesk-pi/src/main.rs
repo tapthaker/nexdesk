@@ -1,6 +1,7 @@
 mod attention;
 mod calibration;
 mod camera;
+mod input;
 mod vision;
 
 use std::{
@@ -16,6 +17,7 @@ use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{bail, Result};
+use input::{MonitorOptions, DEFAULT_KEYBOARD_NAME};
 use opencv::{core::Size, prelude::MatTraitConst};
 use vision::{primary_face, DetectorConfig, HeadFeatures, YuNetDetector};
 
@@ -117,6 +119,21 @@ enum Command {
         output: PathBuf,
     },
 
+    /// Print keyboard events without taking exclusive control of the device.
+    InputMonitor {
+        /// Input event device path; omit to discover the device by name.
+        #[arg(long)]
+        device: Option<PathBuf>,
+
+        /// Exact input device name used for automatic discovery.
+        #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
+        name: String,
+
+        /// Stop after this many key press, release, or repeat events.
+        #[arg(long)]
+        events: Option<NonZeroU32>,
+    },
+
     /// Classify attention continuously using calibrated display profiles.
     Track {
         #[command(flatten)]
@@ -195,6 +212,15 @@ fn main() -> Result<()> {
             model,
             output,
         )?,
+        Command::InputMonitor {
+            device,
+            name,
+            events,
+        } => input::monitor(MonitorOptions {
+            device,
+            name,
+            events,
+        })?,
         Command::Track {
             camera,
             frames,
@@ -496,6 +522,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_input_monitor_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "input-monitor"]).unwrap();
+        match cli.command {
+            Command::InputMonitor {
+                device,
+                name,
+                events,
+            } => {
+                assert_eq!(device, None);
+                assert_eq!(name, DEFAULT_KEYBOARD_NAME);
+                assert_eq!(events, None);
+            }
+            _ => panic!("expected input-monitor command"),
+        }
+    }
+
+    #[test]
+    fn parses_input_monitor_overrides() {
+        let cli = Cli::try_parse_from([
+            "nexdesk-pi",
+            "input-monitor",
+            "--device",
+            "/dev/input/event7",
+            "--name",
+            "Other keyboard",
+            "--events",
+            "4",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::InputMonitor {
+                device,
+                name,
+                events,
+            } => {
+                assert_eq!(device, Some(PathBuf::from("/dev/input/event7")));
+                assert_eq!(name, "Other keyboard");
+                assert_eq!(events.map(NonZeroU32::get), Some(4));
+            }
+            _ => panic!("expected input-monitor command"),
+        }
+    }
+
+    #[test]
     fn parses_track_defaults() {
         let cli = Cli::try_parse_from(["nexdesk-pi", "track"]).unwrap();
         match cli.command {
@@ -526,5 +596,10 @@ mod tests {
     #[test]
     fn rejects_zero_detect_frames() {
         assert!(Cli::try_parse_from(["nexdesk-pi", "detect", "--frames", "0"]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_input_events() {
+        assert!(Cli::try_parse_from(["nexdesk-pi", "input-monitor", "--events", "0"]).is_err());
     }
 }
