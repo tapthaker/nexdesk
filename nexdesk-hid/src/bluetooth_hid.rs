@@ -346,12 +346,14 @@ async fn serve_routing_loop(
         })
         .wrap_err("failed to start the keyboard input thread")?;
 
+    let connection_gate = Arc::new(tokio::sync::Mutex::new(()));
     let trackpad_address = options.trackpad;
     let trackpad_event_tx = event_tx.clone();
     tokio::spawn(maintain_trackpad(
         local_address,
         trackpad_address,
         trackpad_event_tx,
+        connection_gate.clone(),
     ));
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
@@ -362,6 +364,7 @@ async fn serve_routing_loop(
             remote_address,
             next_connection_id.clone(),
             peer_event_tx.clone(),
+            connection_gate.clone(),
         ));
     }
 
@@ -453,10 +456,15 @@ async fn maintain_trackpad(
     local_address: Address,
     trackpad_address: Address,
     events: mpsc::UnboundedSender<RouterEvent>,
+    connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let trackpad = trackpad_address.to_string();
     loop {
-        match connect_hid_host(local_address, trackpad_address).await {
+        let connection = {
+            let _guard = connection_gate.lock().await;
+            connect_hid_host(local_address, trackpad_address).await
+        };
+        match connection {
             Ok((control, interrupt)) => {
                 if let Err(error) = enable_trackpad_multitouch(&control).await {
                     eprintln!(
@@ -523,10 +531,15 @@ async fn maintain_outbound_host(
     remote_address: Address,
     next_connection_id: Arc<AtomicU64>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
+    connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = remote_address.to_string();
     loop {
-        match connect_hid_host(local_address, remote_address).await {
+        let connection = {
+            let _guard = connection_gate.lock().await;
+            connect_hid_host(local_address, remote_address).await
+        };
+        match connection {
             Ok((control, interrupt)) => {
                 let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
                 let (report_tx, report_rx) = mpsc::unbounded_channel();
