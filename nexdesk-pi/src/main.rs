@@ -181,13 +181,25 @@ enum Command {
         #[arg(long, default_value_t = 0.5)]
         minimum_margin: f32,
 
+        /// Maximum distance eligible for the fast high-confidence dwell path.
+        #[arg(long, default_value_t = 2.0)]
+        fast_maximum_distance: f32,
+
+        /// Minimum margin eligible for the fast high-confidence dwell path.
+        #[arg(long, default_value_t = 2.0)]
+        fast_minimum_margin: f32,
+
         /// Minimum interval between attention inference samples.
         #[arg(long, default_value_t = 200)]
         sample_interval_ms: u64,
 
-        /// Continuous attention required before changing focus.
+        /// Continuous normal-confidence attention required before changing focus.
         #[arg(long, default_value_t = 300)]
         dwell_ms: u64,
+
+        /// Continuous high-confidence attention required before changing focus.
+        #[arg(long, default_value_t = 100)]
+        fast_dwell_ms: u64,
 
         /// Minimum time between focus changes.
         #[arg(long, default_value_t = 500)]
@@ -354,8 +366,11 @@ fn main() -> Result<()> {
             inference_width,
             maximum_distance,
             minimum_margin,
+            fast_maximum_distance,
+            fast_minimum_margin,
             sample_interval_ms,
             dwell_ms,
+            fast_dwell_ms,
             cooldown_ms,
             verbose,
             model,
@@ -367,8 +382,11 @@ fn main() -> Result<()> {
                 inference_width,
                 maximum_distance,
                 minimum_margin,
+                fast_maximum_distance,
+                fast_minimum_margin,
                 sample_interval: Duration::from_millis(sample_interval_ms),
                 dwell: Duration::from_millis(dwell_ms),
+                fast_dwell: Duration::from_millis(fast_dwell_ms),
                 cooldown: Duration::from_millis(cooldown_ms),
                 verbose,
                 model,
@@ -435,8 +453,11 @@ fn main() -> Result<()> {
                 inference_width,
                 maximum_distance,
                 minimum_margin,
+                fast_maximum_distance: maximum_distance,
+                fast_minimum_margin: minimum_margin,
                 sample_interval: Duration::ZERO,
                 dwell: Duration::from_millis(dwell_ms),
+                fast_dwell: Duration::from_millis(dwell_ms),
                 cooldown: Duration::from_millis(cooldown_ms),
                 verbose,
                 model,
@@ -591,8 +612,11 @@ struct TrackOptions {
     inference_width: NonZeroU32,
     maximum_distance: f32,
     minimum_margin: f32,
+    fast_maximum_distance: f32,
+    fast_minimum_margin: f32,
     sample_interval: Duration,
     dwell: Duration,
+    fast_dwell: Duration,
     cooldown: Duration,
     verbose: bool,
     model: PathBuf,
@@ -647,7 +671,23 @@ fn track_with_focus(
         options.maximum_distance,
         options.minimum_margin,
     )?;
-    let mut tracker = AttentionTracker::new(options.dwell, options.cooldown);
+    if !options.fast_maximum_distance.is_finite()
+        || options.fast_maximum_distance <= 0.0
+        || options.fast_maximum_distance > options.maximum_distance
+    {
+        bail!("fast maximum distance must be positive and no greater than maximum distance");
+    }
+    if !options.fast_minimum_margin.is_finite()
+        || options.fast_minimum_margin < options.minimum_margin
+    {
+        bail!("fast minimum margin must be no less than minimum margin");
+    }
+    let adaptive_dwell = options.fast_dwell < options.dwell;
+    let mut tracker = if adaptive_dwell {
+        AttentionTracker::with_fast_dwell(options.dwell, options.fast_dwell, options.cooldown)
+    } else {
+        AttentionTracker::new(options.dwell, options.cooldown)
+    };
     let mut camera = Camera::open(camera_args.into())?;
     let mut detector = YuNetDetector::load(
         &options.model,
@@ -671,23 +711,34 @@ fn track_with_focus(
             .transpose()?
             .and_then(|features| classifier.classify(features));
 
+        let high_confidence = classification.as_ref().is_some_and(|classification| {
+            classification.distance <= options.fast_maximum_distance
+                && classification.margin >= options.fast_minimum_margin
+        });
         if options.verbose {
             if let Some(classification) = &classification {
                 println!(
-                    "frame={frame_number} attention={} distance={:.3} margin={:.3}",
-                    classification.label, classification.distance, classification.margin
+                    "frame={frame_number} attention={} confidence={} distance={:.3} margin={:.3}",
+                    classification.label,
+                    if high_confidence { "high" } else { "normal" },
+                    classification.distance,
+                    classification.margin
                 );
             } else {
                 println!("frame={frame_number} attention=unknown");
             }
         }
 
-        if let Some(change) = tracker.observe(
-            classification
-                .as_ref()
-                .map(|classification| classification.label.as_str()),
-            started.elapsed(),
-        ) {
+        let observed = classification
+            .as_ref()
+            .map(|classification| classification.label.as_str());
+        let now = started.elapsed();
+        let change = if adaptive_dwell {
+            tracker.observe_confident(observed, high_confidence, now)
+        } else {
+            tracker.observe(observed, now)
+        };
+        if let Some(change) = change {
             println!(
                 "focus previous={} current={}",
                 change.previous.as_deref().unwrap_or("none"),
@@ -818,8 +869,11 @@ mod tests {
                 left_host,
                 right_host,
                 inference_width,
+                fast_maximum_distance,
+                fast_minimum_margin,
                 sample_interval_ms,
                 dwell_ms,
+                fast_dwell_ms,
                 cooldown_ms,
                 calibration,
                 ..
@@ -831,8 +885,11 @@ mod tests {
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
                 assert_eq!(inference_width.get(), 640);
+                assert_eq!(fast_maximum_distance, 2.0);
+                assert_eq!(fast_minimum_margin, 2.0);
                 assert_eq!(sample_interval_ms, 200);
                 assert_eq!(dwell_ms, 300);
+                assert_eq!(fast_dwell_ms, 100);
                 assert_eq!(cooldown_ms, 500);
                 assert_eq!(calibration, PathBuf::from(DEFAULT_CALIBRATION_PATH));
             }

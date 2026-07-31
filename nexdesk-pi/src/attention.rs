@@ -107,6 +107,7 @@ pub struct FocusChange {
 struct Candidate {
     label: String,
     since: Duration,
+    fast_since: Option<Duration>,
 }
 
 #[derive(Debug, Clone)]
@@ -115,16 +116,22 @@ pub struct AttentionTracker {
     candidate: Option<Candidate>,
     last_change: Option<Duration>,
     dwell: Duration,
+    fast_dwell: Duration,
     cooldown: Duration,
 }
 
 impl AttentionTracker {
     pub fn new(dwell: Duration, cooldown: Duration) -> Self {
+        Self::with_fast_dwell(dwell, dwell, cooldown)
+    }
+
+    pub fn with_fast_dwell(dwell: Duration, fast_dwell: Duration, cooldown: Duration) -> Self {
         Self {
             current: None,
             candidate: None,
             last_change: None,
             dwell,
+            fast_dwell: fast_dwell.min(dwell),
             cooldown,
         }
     }
@@ -134,6 +141,15 @@ impl AttentionTracker {
     }
 
     pub fn observe(&mut self, observed: Option<&str>, now: Duration) -> Option<FocusChange> {
+        self.observe_confident(observed, false, now)
+    }
+
+    pub fn observe_confident(
+        &mut self,
+        observed: Option<&str>,
+        high_confidence: bool,
+        now: Duration,
+    ) -> Option<FocusChange> {
         let Some(observed) = observed else {
             self.candidate = None;
             return None;
@@ -152,12 +168,22 @@ impl AttentionTracker {
             self.candidate = Some(Candidate {
                 label: observed.to_owned(),
                 since: now,
+                fast_since: high_confidence.then_some(now),
             });
             return None;
         }
 
-        let candidate = self.candidate.as_ref().expect("candidate was set above");
-        let dwelled = now.saturating_sub(candidate.since) >= self.dwell;
+        let candidate = self.candidate.as_mut().expect("candidate was set above");
+        if high_confidence {
+            candidate.fast_since.get_or_insert(now);
+        } else {
+            candidate.fast_since = None;
+        }
+        let normally_dwelled = now.saturating_sub(candidate.since) >= self.dwell;
+        let quickly_dwelled = candidate
+            .fast_since
+            .is_some_and(|since| now.saturating_sub(since) >= self.fast_dwell);
+        let dwelled = normally_dwelled || quickly_dwelled;
         let cooled_down = self
             .last_change
             .is_none_or(|last_change| now.saturating_sub(last_change) >= self.cooldown);
@@ -242,6 +268,45 @@ mod tests {
                 current: "left".to_owned(),
             })
         );
+    }
+
+    #[test]
+    fn switches_faster_after_continuous_high_confidence() {
+        let mut tracker = AttentionTracker::with_fast_dwell(
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            tracker.observe_confident(Some("left"), true, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            tracker.observe_confident(Some("left"), true, Duration::from_millis(99)),
+            None
+        );
+        assert!(tracker
+            .observe_confident(Some("left"), true, Duration::from_millis(100))
+            .is_some());
+    }
+
+    #[test]
+    fn normal_confidence_resets_only_the_fast_dwell_path() {
+        let mut tracker = AttentionTracker::with_fast_dwell(
+            Duration::from_millis(300),
+            Duration::from_millis(100),
+            Duration::ZERO,
+        );
+        tracker.observe_confident(Some("left"), true, Duration::ZERO);
+        tracker.observe_confident(Some("left"), false, Duration::from_millis(75));
+        tracker.observe_confident(Some("left"), true, Duration::from_millis(100));
+        assert_eq!(
+            tracker.observe_confident(Some("left"), true, Duration::from_millis(175)),
+            None
+        );
+        assert!(tracker
+            .observe_confident(Some("left"), true, Duration::from_millis(200))
+            .is_some());
     }
 
     #[test]
