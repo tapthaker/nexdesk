@@ -18,6 +18,7 @@ pub struct MonitorOptions {
     pub hid_reports: bool,
 }
 
+#[derive(Clone)]
 pub struct CaptureOptions {
     pub device: Option<PathBuf>,
     pub name: String,
@@ -74,6 +75,7 @@ pub fn monitor(options: MonitorOptions) -> Result<()> {
 
 pub fn capture(
     options: CaptureOptions,
+    mut handle_ready: impl FnMut() -> Result<()>,
     mut handle_event: impl FnMut(u16, i32) -> Result<()>,
 ) -> Result<()> {
     let (path, mut device) = open_device(options.device.as_deref(), &options.name)?;
@@ -86,6 +88,7 @@ pub fn capture(
         device.name().unwrap_or("unknown")
     );
     io::stdout().flush()?;
+    handle_ready()?;
 
     loop {
         for event in device

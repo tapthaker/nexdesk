@@ -126,6 +126,18 @@ impl KeyboardRouter {
         Ok(actions)
     }
 
+    pub fn release_selected(&mut self) -> Option<RouteAction> {
+        self.keyboard.release_all();
+        self.pressed_linux_keys.clear();
+        self.suppressed_linux_keys.clear();
+        let address = self.destinations.get(self.selected.as_ref()?)?.clone();
+        Some(RouteAction {
+            address,
+            report: KeyboardReport::default(),
+            reason: RouteReason::HandoffRelease,
+        })
+    }
+
     pub fn apply_linux_key_with_hotkeys(&mut self, code: u16, value: i32) -> Result<KeyRouting> {
         match value {
             0 => {
@@ -240,6 +252,25 @@ mod tests {
         );
         assert_eq!(router.selected(), Some("left"));
         assert!(router.select("left").unwrap().is_empty());
+    }
+
+    #[test]
+    fn input_disconnect_releases_selected_destination_and_held_state() {
+        let mut router = router();
+        router.select("left").unwrap();
+        router.apply_linux_key(125, 1);
+        router.apply_linux_key(30, 1);
+
+        assert_eq!(
+            router.release_selected(),
+            Some(RouteAction {
+                address: "E8:BF:B8:59:59:06".to_owned(),
+                report: KeyboardReport::default(),
+                reason: RouteReason::HandoffRelease,
+            })
+        );
+        assert_eq!(router.apply_linux_key(125, 0), None);
+        assert_eq!(router.apply_linux_key(30, 0), None);
     }
 
     #[test]

@@ -247,7 +247,8 @@ async fn serve_transport_loop(
 #[derive(Debug)]
 enum RouterEvent {
     Key { code: u16, value: i32 },
-    InputFailed(String),
+    InputConnected,
+    InputDisconnected(String),
 }
 
 struct PeerChannel {
@@ -293,15 +294,32 @@ async fn serve_routing_loop(
     let input_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("keyboard-input".to_owned())
-        .spawn(move || {
+        .spawn(move || loop {
+            let ready_tx = input_event_tx.clone();
             let callback_tx = input_event_tx.clone();
-            if let Err(error) = input::capture(options.input, move |code, value| {
-                callback_tx
-                    .send(RouterEvent::Key { code, value })
-                    .map_err(|_| eyre!("keyboard router stopped"))
-            }) {
-                let _ = input_event_tx.send(RouterEvent::InputFailed(format!("{error:#}")));
+            let result = input::capture(
+                options.input.clone(),
+                move || {
+                    ready_tx
+                        .send(RouterEvent::InputConnected)
+                        .map_err(|_| eyre!("keyboard router stopped"))
+                },
+                move |code, value| {
+                    callback_tx
+                        .send(RouterEvent::Key { code, value })
+                        .map_err(|_| eyre!("keyboard router stopped"))
+                },
+            );
+            let error = result
+                .map(|()| "keyboard capture stopped unexpectedly".to_owned())
+                .unwrap_or_else(|error| format!("{error:#}"));
+            if input_event_tx
+                .send(RouterEvent::InputDisconnected(error))
+                .is_err()
+            {
+                return;
             }
+            std::thread::sleep(Duration::from_secs(1));
         })
         .wrap_err("failed to start the keyboard input thread")?;
 
@@ -365,8 +383,16 @@ async fn serve_routing_loop(
                         }
                     }
                 }
-                Some(RouterEvent::InputFailed(error)) => bail!("keyboard input failed: {error}"),
-                None => bail!("keyboard routing event sources stopped unexpectedly"),
+                Some(RouterEvent::InputConnected) => {
+                    println!("keyboard-route input=connected");
+                }
+                Some(RouterEvent::InputDisconnected(error)) => {
+                    if let Some(action) = router.release_selected() {
+                        dispatch(&mut peers, action);
+                    }
+                    eprintln!("keyboard-route input=waiting error={error}");
+                }
+                None => bail!("keyboard routing event source stopped unexpectedly"),
             },
             result = tokio::signal::ctrl_c() => {
                 result.wrap_err("failed to listen for the shutdown signal")?;
