@@ -31,11 +31,12 @@ Deploy by synchronizing the crate, building natively on the CI machine, and inst
 ```bash
 cd nexdesk-pi
 scripts/install-onnxruntime-gpu.sh
+scripts/install-gstreamer-nvcodec.sh
 scripts/deploy-linux-ci.sh
 scripts/install-linux-ci-service.sh
 ```
 
-The service is installed but deliberately not started until the SliceMK and both output computers are paired and display calibration exists. The checksum-pinned ONNX Runtime 1.22 GPU package runs both YuNet face detection and the dense face landmarker through the GTX 1070 CUDA provider. Set `NEXDESK_DETECTOR_BACKEND=opencv` or `NEXDESK_GAZE_BACKEND=opencv` for CPU-only diagnostics; the persistent service requires `cuda` for both without silent fallback.
+The service is installed but deliberately not started until the SliceMK and both output computers are paired and display calibration exists. The checksum-pinned ONNX Runtime 1.22 GPU package runs both YuNet face detection and the dense face landmarker through the GTX 1070 CUDA provider. A GStreamer 1.26 NVCodec plugin built from a pinned upstream commit captures the camera's H.264 stream, decodes through NVDEC, performs color conversion in CUDA memory, and downloads the final BGR frame for OpenCV geometry. Set `NEXDESK_CAMERA_BACKEND=v4l2`, `NEXDESK_DETECTOR_BACKEND=opencv`, or `NEXDESK_GAZE_BACKEND=opencv` for CPU-only diagnostics; the persistent service requires GPU backends without silent fallback.
 
 ## Legacy Raspberry Pi cross-build and deployment
 
@@ -201,7 +202,7 @@ Run the complete attention-directed keyboard router with both paired host addres
 
 The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. Press Command/Super+`[` to force `left` or Command/Super+`]` to force `right`; the bracket event is consumed and automatic changes are ignored for two seconds. These events are also correction markers for future labeled gaze capture.
 
-The persistent Linux CI service captures at 1920×1080 for usable iris detail, uses 640-pixel face detection, and targets the camera's full 30 Hz cadence with CUDA inference for both neural networks. High-confidence classifications (distance at most 2.0 and margin at least 2.0) switch on their first accepted sample. Other classifications require one confirming sample, normally about 33 ms later. The service applies no additional cooldown; confidence gating and ambiguity rejection remain active. Matching calibration and routing resolution preserves landmark accuracy while moving the dominant inference work off the CPU.
+The persistent Linux CI service captures and hardware-decodes H.264 at 1920×1080 for usable iris detail, uses 640-pixel face detection, and targets the camera's full 30 Hz cadence with CUDA inference for both neural networks. High-confidence classifications (distance at most 2.0 and margin at least 2.0) switch on their first accepted sample. Other classifications require one confirming sample, normally about 33 ms later. The service applies no additional cooldown; confidence gating and ambiguity rejection remain active. Matching calibration and routing resolution preserves landmark accuracy while moving the dominant inference work off the CPU.
 
 ## Persistent event log
 

@@ -2,7 +2,10 @@ use color_eyre::eyre::{bail, Result, WrapErr};
 use opencv::{
     core::Mat,
     prelude::{MatTraitConst, VideoCaptureTrait, VideoCaptureTraitConst},
-    videoio::{VideoCapture, CAP_PROP_FPS, CAP_PROP_FRAME_HEIGHT, CAP_PROP_FRAME_WIDTH, CAP_V4L2},
+    videoio::{
+        VideoCapture, CAP_GSTREAMER, CAP_PROP_FPS, CAP_PROP_FRAME_HEIGHT, CAP_PROP_FRAME_WIDTH,
+        CAP_V4L2,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,16 +43,32 @@ pub struct Camera {
 impl Camera {
     pub fn open(config: CameraConfig) -> Result<Self> {
         let config = config.validate()?;
-        let mut capture = VideoCapture::new(config.device, CAP_V4L2)
-            .wrap_err_with(|| format!("failed to create camera device {}", config.device))?;
+        let backend = std::env::var("NEXDESK_CAMERA_BACKEND")
+            .unwrap_or_else(|_| "v4l2".to_owned())
+            .to_ascii_lowercase();
+        let capture = match backend.as_str() {
+            "v4l2" => {
+                let mut capture =
+                    VideoCapture::new(config.device, CAP_V4L2).wrap_err_with(|| {
+                        format!("failed to create camera device {}", config.device)
+                    })?;
+                capture.set(CAP_PROP_FRAME_WIDTH, f64::from(config.width))?;
+                capture.set(CAP_PROP_FRAME_HEIGHT, f64::from(config.height))?;
+                capture.set(CAP_PROP_FPS, f64::from(config.fps))?;
+                capture
+            }
+            "nvdec" => {
+                let pipeline = nvdec_pipeline(config);
+                VideoCapture::from_file(&pipeline, CAP_GSTREAMER)
+                    .wrap_err("failed to create NVDEC GStreamer camera pipeline")?
+            }
+            _ => bail!("NEXDESK_CAMERA_BACKEND must be v4l2 or nvdec"),
+        };
 
         if !capture.is_opened()? {
             bail!("camera device {} could not be opened", config.device);
         }
-
-        capture.set(CAP_PROP_FRAME_WIDTH, f64::from(config.width))?;
-        capture.set(CAP_PROP_FRAME_HEIGHT, f64::from(config.height))?;
-        capture.set(CAP_PROP_FPS, f64::from(config.fps))?;
+        println!("camera backend={backend}");
 
         let mut camera = Self {
             capture,
@@ -72,6 +91,13 @@ impl Camera {
     pub fn negotiated_fps(&self) -> Result<f64> {
         Ok(self.capture.get(CAP_PROP_FPS)?)
     }
+}
+
+fn nvdec_pipeline(config: CameraConfig) -> String {
+    format!(
+        "v4l2src device=/dev/video{} io-mode=mmap ! video/x-h264,width={},height={},framerate={}/1 ! h264parse ! nvh264dec ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=BGR ! cudadownload ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false",
+        config.device, config.width, config.height, config.fps
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,6 +133,16 @@ mod tests {
             fps: 30,
             warmup_frames: 5,
         }
+    }
+
+    #[test]
+    fn builds_nvdec_pipeline_for_camera_configuration() {
+        let pipeline = nvdec_pipeline(valid_config());
+        assert!(pipeline.contains("device=/dev/video0"));
+        assert!(pipeline.contains("video/x-h264,width=640,height=480,framerate=30/1"));
+        assert!(pipeline.contains("nvh264dec"));
+        assert!(pipeline.contains("video/x-raw(memory:CUDAMemory),format=BGR"));
+        assert!(pipeline.ends_with("appsink drop=true max-buffers=1 sync=false"));
     }
 
     #[test]
