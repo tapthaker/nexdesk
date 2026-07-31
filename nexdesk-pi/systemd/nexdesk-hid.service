@@ -12,7 +12,7 @@ Environment=NEXDESK_GAZE_BACKEND=cuda
 Environment=NEXDESK_ONNXRUNTIME_PATH=/opt/onnxruntime-gpu/lib/libonnxruntime.so
 ExecStartPre=/bin/sh -c 'if [ -f /var/log/nexdesk-events.log ] && [ "$(wc -c </var/log/nexdesk-events.log)" -gt 10485760 ]; then mv -f /var/log/nexdesk-events.log /var/log/nexdesk-events.log.1; fi'
 ExecStartPre=/bin/sh -c 'printf "service: started\n" >>/var/log/nexdesk-events.log'
-ExecStart=/usr/local/bin/nexdesk-pi route --adapter 6C:4C:BC:B5:44:FE --width 1920 --height 1080 --inference-width 640 --sample-interval-ms 33 --dwell-ms 100 --fast-dwell-ms 0 --cooldown-ms 0 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56
+ExecStart=/usr/local/bin/nexdesk-pi route --adapter 6C:4C:BC:B5:44:FE --width 1920 --height 1080 --inference-width 640 --fast-maximum-distance 2 --fast-minimum-margin 0.5 --sample-interval-ms 33 --dwell-ms 100 --fast-dwell-ms 0 --cooldown-ms 0 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56
 ExecStopPost=/bin/sh -c 'printf "service: stopped (%%s)\n" "$SERVICE_RESULT" >>/var/log/nexdesk-events.log'
 Restart=on-failure
 RestartSec=3
