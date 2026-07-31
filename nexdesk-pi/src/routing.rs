@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use color_eyre::eyre::{bail, Result};
 
@@ -24,11 +24,23 @@ pub struct RouteAction {
     pub reason: RouteReason,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KeyRouting {
+    None,
+    Report(RouteAction),
+    Force {
+        label: String,
+        actions: Vec<RouteAction>,
+    },
+}
+
 #[derive(Debug)]
 pub struct KeyboardRouter {
     destinations: BTreeMap<String, String>,
     selected: Option<String>,
     keyboard: KeyboardState,
+    pressed_linux_keys: BTreeSet<u16>,
+    suppressed_linux_keys: BTreeSet<u16>,
 }
 
 impl KeyboardRouter {
@@ -73,6 +85,8 @@ impl KeyboardRouter {
             destinations: by_label,
             selected: None,
             keyboard: KeyboardState::default(),
+            pressed_linux_keys: BTreeSet::new(),
+            suppressed_linux_keys: BTreeSet::new(),
         })
     }
 
@@ -109,6 +123,45 @@ impl KeyboardRouter {
             reason: RouteReason::DestinationInitialize,
         });
         Ok(actions)
+    }
+
+    pub fn apply_linux_key_with_hotkeys(&mut self, code: u16, value: i32) -> Result<KeyRouting> {
+        match value {
+            0 => {
+                self.pressed_linux_keys.remove(&code);
+            }
+            1 => {
+                self.pressed_linux_keys.insert(code);
+            }
+            2 => {}
+            _ => return Ok(KeyRouting::None),
+        }
+
+        if self.suppressed_linux_keys.contains(&code) {
+            if value == 0 {
+                self.suppressed_linux_keys.remove(&code);
+            }
+            return Ok(KeyRouting::None);
+        }
+
+        let command_held =
+            self.pressed_linux_keys.contains(&125) || self.pressed_linux_keys.contains(&126);
+        let forced_label = match (value, command_held, code) {
+            (1, true, 26) => Some("left"),
+            (1, true, 27) => Some("right"),
+            _ => None,
+        };
+        if let Some(label) = forced_label {
+            self.suppressed_linux_keys.insert(code);
+            return Ok(KeyRouting::Force {
+                label: label.to_owned(),
+                actions: self.select(label)?,
+            });
+        }
+
+        Ok(self
+            .apply_linux_key(code, value)
+            .map_or(KeyRouting::None, KeyRouting::Report))
     }
 
     pub fn apply_linux_key(&mut self, code: u16, value: i32) -> Option<RouteAction> {
@@ -204,6 +257,76 @@ mod tests {
                 reason: RouteReason::KeyEvent,
             })
         );
+    }
+
+    #[test]
+    fn command_brackets_force_destinations_and_consume_trigger_keys() {
+        let mut router = router();
+        router.select("right").unwrap();
+
+        assert!(matches!(
+            router.apply_linux_key_with_hotkeys(125, 1).unwrap(),
+            KeyRouting::Report(_)
+        ));
+        assert_eq!(
+            router.apply_linux_key_with_hotkeys(26, 1).unwrap(),
+            KeyRouting::Force {
+                label: "left".to_owned(),
+                actions: vec![
+                    RouteAction {
+                        address: "68:5E:DD:55:7F:56".to_owned(),
+                        report: KeyboardReport::default(),
+                        reason: RouteReason::HandoffRelease,
+                    },
+                    RouteAction {
+                        address: "E8:BF:B8:59:59:06".to_owned(),
+                        report: KeyboardReport::default(),
+                        reason: RouteReason::DestinationInitialize,
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            router.apply_linux_key_with_hotkeys(26, 2).unwrap(),
+            KeyRouting::None
+        );
+        assert_eq!(
+            router.apply_linux_key_with_hotkeys(26, 0).unwrap(),
+            KeyRouting::None
+        );
+        assert_eq!(
+            router.apply_linux_key_with_hotkeys(125, 0).unwrap(),
+            KeyRouting::None
+        );
+    }
+
+    #[test]
+    fn command_right_bracket_forces_right_even_with_shift_held() {
+        let mut router = router();
+        router.select("left").unwrap();
+        router.apply_linux_key_with_hotkeys(125, 1).unwrap();
+        router.apply_linux_key_with_hotkeys(42, 1).unwrap();
+        assert!(matches!(
+            router.apply_linux_key_with_hotkeys(27, 1).unwrap(),
+            KeyRouting::Force { ref label, .. } if label == "right"
+        ));
+        assert_eq!(router.selected(), Some("right"));
+    }
+
+    #[test]
+    fn bracket_without_command_is_forwarded_normally() {
+        let mut router = router();
+        router.select("left").unwrap();
+        assert!(matches!(
+            router.apply_linux_key_with_hotkeys(26, 1).unwrap(),
+            KeyRouting::Report(RouteAction {
+                report: KeyboardReport {
+                    keys: [0x2f, 0, 0, 0, 0, 0],
+                    ..
+                },
+                ..
+            })
+        ));
     }
 
     #[test]

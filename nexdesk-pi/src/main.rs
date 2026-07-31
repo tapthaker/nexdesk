@@ -169,6 +169,10 @@ enum Command {
         #[arg(long)]
         right_host: Address,
 
+        /// Ignore automatic attention changes briefly after a force-switch shortcut.
+        #[arg(long, default_value_t = 2000)]
+        manual_override_ms: u64,
+
         /// Maximum frame width passed to YuNet.
         #[arg(long, default_value = "640")]
         inference_width: NonZeroU32,
@@ -363,6 +367,7 @@ fn main() -> Result<()> {
             name,
             left_host,
             right_host,
+            manual_override_ms,
             inference_width,
             maximum_distance,
             minimum_margin,
@@ -402,6 +407,7 @@ fn main() -> Result<()> {
                 name,
             },
             destinations(left_host, right_host),
+            Duration::from_millis(manual_override_ms),
         )?,
         Command::RouteKeyboard {
             adapter,
@@ -421,6 +427,7 @@ fn main() -> Result<()> {
                 destinations: destinations(left_host, right_host),
                 selected: Some(selected),
                 selection_updates: None,
+                manual_override: Duration::ZERO,
                 input: CaptureOptions { device, name },
             },
         )?,
@@ -629,6 +636,7 @@ fn route(
     server_options: bluetooth_hid::ServerOptions,
     input_options: CaptureOptions,
     destinations: Vec<Destination>,
+    manual_override: Duration,
 ) -> Result<()> {
     let (selection_tx, selection_rx) = mpsc::channel();
     thread::Builder::new()
@@ -651,6 +659,7 @@ fn route(
             destinations,
             selected: None,
             selection_updates: Some(selection_rx),
+            manual_override,
             input: input_options,
         },
     )
@@ -868,6 +877,7 @@ mod tests {
                 name,
                 left_host,
                 right_host,
+                manual_override_ms,
                 inference_width,
                 fast_maximum_distance,
                 fast_minimum_margin,
@@ -884,6 +894,7 @@ mod tests {
                 assert_eq!(name, DEFAULT_KEYBOARD_NAME);
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
+                assert_eq!(manual_override_ms, 2000);
                 assert_eq!(inference_width.get(), 640);
                 assert_eq!(fast_maximum_distance, 2.0);
                 assert_eq!(fast_minimum_margin, 2.0);

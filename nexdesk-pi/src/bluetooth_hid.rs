@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use crate::{
     hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
-    routing::{Destination, KeyboardRouter, RouteAction},
+    routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
 };
 
 // BlueZ's input plugin already owns the standard HID profile UUID because it
@@ -46,6 +46,7 @@ pub struct RoutingOptions {
     pub destinations: Vec<Destination>,
     pub selected: Option<String>,
     pub selection_updates: Option<std::sync::mpsc::Receiver<SelectionUpdate>>,
+    pub manual_override: Duration,
     pub input: CaptureOptions,
 }
 
@@ -241,6 +242,7 @@ async fn serve_routing_loop(
     local_address: Address,
     options: RoutingOptions,
 ) -> Result<()> {
+    let manual_override = options.manual_override;
     let remote_addresses = options
         .destinations
         .iter()
@@ -312,6 +314,7 @@ async fn serve_routing_loop(
     }
 
     let mut peers: BTreeMap<String, PeerChannel> = BTreeMap::new();
+    let mut manual_override_until = None;
     for action in initial_actions {
         dispatch(&mut peers, action);
     }
@@ -349,11 +352,27 @@ async fn serve_routing_loop(
             },
             event = event_rx.recv() => match event {
                 Some(RouterEvent::Key { code, value }) => {
-                    if let Some(action) = router.apply_linux_key(code, value) {
-                        dispatch(&mut peers, action);
+                    match router.apply_linux_key_with_hotkeys(code, value)? {
+                        KeyRouting::None => {}
+                        KeyRouting::Report(action) => dispatch(&mut peers, action),
+                        KeyRouting::Force { label, actions } => {
+                            for action in actions {
+                                dispatch(&mut peers, action);
+                            }
+                            manual_override_until = Some(tokio::time::Instant::now() + manual_override);
+                            println!(
+                                "keyboard-route selected={label} source=shortcut override_ms={} state=forced-correction",
+                                manual_override.as_millis()
+                            );
+                        }
                     }
                 }
                 Some(RouterEvent::Selection(label)) => {
+                    if manual_override_until.is_some_and(|until| tokio::time::Instant::now() < until) {
+                        println!("keyboard-route attention={label} state=ignored-during-manual-override");
+                        continue;
+                    }
+                    manual_override_until = None;
                     let previous = router.selected().unwrap_or("none").to_owned();
                     for action in router.select(&label)? {
                         dispatch(&mut peers, action);
