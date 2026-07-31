@@ -143,7 +143,18 @@ NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/open-hid-pairing.sh
 
 Nearby computers can then discover `Nexdesk Keyboard`. Override the window with `NEXDESK_HID_PAIRING_SECONDS`. The server registers a standard keyboard SDP record and keeps each host's L2CAP channels separate so routing can target one computer without broadcasting to the other. It remains active after discovery closes.
 
-The server automatically configures Bluetooth device class `0x002540` and therefore runs as root. Its built-in `NoInputNoOutput` BlueZ agent accepts local Just Works pairing requests only while BlueZ considers the adapter pairable. The HID server currently presents the transport and sends an initial all-keys-released report; attention-directed event forwarding is the next integration step.
+The server automatically configures Bluetooth device class `0x002540` and therefore runs as root. Its built-in `NoInputNoOutput` BlueZ agent accepts local Just Works pairing requests only while BlueZ considers the adapter pairable.
+
+Verify exclusive keyboard forwarding to one selected host before enabling attention routing:
+
+```bash
+/usr/local/bin/nexdesk-pi route-keyboard \
+  --left-host E8:BF:B8:59:59:06 \
+  --right-host 68:5E:DD:55:7F:56 \
+  --selected left
+```
+
+`route-keyboard` grabs the SliceMK keyboard event device so no other local process can consume those events. It keeps each host connection separate and sends reports only to the selected address. A destination handoff releases all keys on the previous host, clears internal held-key state, and initializes the new host with an all-keys-released report. Any key held during a handoff must be released and pressed again, preventing stuck modifiers or accidental input on the new host.
 
 ## Attention tracking
 

@@ -18,6 +18,11 @@ pub struct MonitorOptions {
     pub hid_reports: bool,
 }
 
+pub struct CaptureOptions {
+    pub device: Option<PathBuf>,
+    pub name: String,
+}
+
 pub fn monitor(options: MonitorOptions) -> Result<()> {
     let (path, mut device) = open_device(options.device.as_deref(), &options.name)?;
     let name = device.name().unwrap_or("unknown");
@@ -65,6 +70,33 @@ pub fn monitor(options: MonitorOptions) -> Result<()> {
 
     println!("summary key_events={event_count}");
     Ok(())
+}
+
+pub fn capture(
+    options: CaptureOptions,
+    mut handle_event: impl FnMut(u16, i32) -> Result<()>,
+) -> Result<()> {
+    let (path, mut device) = open_device(options.device.as_deref(), &options.name)?;
+    device
+        .grab()
+        .wrap_err_with(|| format!("failed to grab input device {}", path.display()))?;
+    println!(
+        "input device={} name={:?} mode=exclusive",
+        path.display(),
+        device.name().unwrap_or("unknown")
+    );
+    io::stdout().flush()?;
+
+    loop {
+        for event in device
+            .fetch_events()
+            .wrap_err_with(|| format!("failed to read input events from {}", path.display()))?
+        {
+            if matches!(event.kind(), InputEventKind::Key(_)) {
+                handle_event(event.code(), event.value())?;
+            }
+        }
+    }
 }
 
 fn open_device(path: Option<&Path>, expected_name: &str) -> Result<(PathBuf, Device)> {

@@ -4,6 +4,7 @@ mod calibration;
 mod camera;
 mod hid;
 mod input;
+mod routing;
 mod vision;
 
 use std::{
@@ -15,12 +16,14 @@ use std::{
 };
 
 use attention::{AttentionClassifier, AttentionTracker};
+use bluer::Address;
 use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{bail, Result};
-use input::{MonitorOptions, DEFAULT_KEYBOARD_NAME};
+use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
 use opencv::{core::Size, prelude::MatTraitConst};
+use routing::Destination;
 use vision::{primary_face, DetectorConfig, HeadFeatures, YuNetDetector};
 
 const DEFAULT_MODEL_PATH: &str =
@@ -136,6 +139,37 @@ enum Command {
         pairing_seconds: Option<NonZeroU64>,
     },
 
+    /// Forward the physical keyboard exclusively to one Bluetooth host.
+    RouteKeyboard {
+        /// BlueZ adapter used for virtual HID output.
+        #[arg(long, default_value = "hci0")]
+        adapter: String,
+
+        /// Bluetooth name advertised to host computers.
+        #[arg(long, default_value = "Nexdesk Keyboard")]
+        alias: String,
+
+        /// Input event device path; omit to discover the device by name.
+        #[arg(long)]
+        device: Option<PathBuf>,
+
+        /// Exact input device name used for automatic discovery.
+        #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
+        name: String,
+
+        /// Bluetooth address routed by the left attention label.
+        #[arg(long)]
+        left_host: Address,
+
+        /// Bluetooth address routed by the right attention label.
+        #[arg(long)]
+        right_host: Address,
+
+        /// Initial destination label, either left or right.
+        #[arg(long, default_value = "left")]
+        selected: String,
+    },
+
     /// Print keyboard events without taking exclusive control of the device.
     InputMonitor {
         /// Input event device path; omit to discover the device by name.
@@ -242,6 +276,35 @@ fn main() -> Result<()> {
             alias,
             pairing_window: pairing_seconds.map(|seconds| Duration::from_secs(seconds.get())),
         })?,
+        Command::RouteKeyboard {
+            adapter,
+            alias,
+            device,
+            name,
+            left_host,
+            right_host,
+            selected,
+        } => bluetooth_hid::serve_routed(
+            bluetooth_hid::ServerOptions {
+                adapter,
+                alias,
+                pairing_window: None,
+            },
+            bluetooth_hid::RoutingOptions {
+                destinations: vec![
+                    Destination {
+                        label: "left".to_owned(),
+                        address: left_host.to_string(),
+                    },
+                    Destination {
+                        label: "right".to_owned(),
+                        address: right_host.to_string(),
+                    },
+                ],
+                selected,
+                input: CaptureOptions { device, name },
+            },
+        )?,
         Command::InputMonitor {
             device,
             name,
@@ -567,6 +630,38 @@ mod tests {
                 assert_eq!(pairing_seconds, None);
             }
             _ => panic!("expected hid-server command"),
+        }
+    }
+
+    #[test]
+    fn parses_route_keyboard() {
+        let cli = Cli::try_parse_from([
+            "nexdesk-pi",
+            "route-keyboard",
+            "--left-host",
+            "E8:BF:B8:59:59:06",
+            "--right-host",
+            "68:5E:DD:55:7F:56",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::RouteKeyboard {
+                adapter,
+                device,
+                name,
+                left_host,
+                right_host,
+                selected,
+                ..
+            } => {
+                assert_eq!(adapter, "hci0");
+                assert_eq!(device, None);
+                assert_eq!(name, DEFAULT_KEYBOARD_NAME);
+                assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
+                assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
+                assert_eq!(selected, "left");
+            }
+            _ => panic!("expected route-keyboard command"),
         }
     }
 
