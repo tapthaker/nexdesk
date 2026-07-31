@@ -593,6 +593,16 @@ fn attention_features(
     ))
 }
 
+fn tolerate_attention_error<T>(result: Result<Option<T>>) -> Option<T> {
+    match result {
+        Ok(observation) => observation,
+        Err(error) => {
+            eprintln!("attention observation=unknown reason={error:#}");
+            None
+        }
+    }
+}
+
 fn detect(
     camera_args: CameraArgs,
     frames: NonZeroU32,
@@ -759,11 +769,9 @@ fn calibrate(
         let sample_started = Instant::now();
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, inference_width.get())?;
-        if let Some(features) = primary_face(&detections)
-            .map(|face| attention_features(&frame, face, &mut face_landmarker))
-            .transpose()?
-            .flatten()
-        {
+        if let Some(features) = primary_face(&detections).and_then(|face| {
+            tolerate_attention_error(attention_features(&frame, face, &mut face_landmarker))
+        }) {
             samples.push(features);
             if samples.len() % 10 == 0 || samples.len() == required_samples {
                 println!(
@@ -837,11 +845,9 @@ fn calibrate_sweep(
         let sample_started = Instant::now();
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, options.inference_width.get())?;
-        if let Some(features) = primary_face(&detections)
-            .map(|face| attention_features(&frame, face, &mut face_landmarker))
-            .transpose()?
-            .flatten()
-        {
+        if let Some(features) = primary_face(&detections).and_then(|face| {
+            tolerate_attention_error(attention_features(&frame, face, &mut face_landmarker))
+        }) {
             samples.push(features);
         }
         let elapsed_swipes = (started.elapsed().as_secs() / options.seconds_per_swipe.get()) as u32;
@@ -1013,9 +1019,9 @@ fn track_with_focus(
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, options.inference_width.get())?;
         let classification = primary_face(&detections)
-            .map(|face| attention_features(&frame, face, &mut face_landmarker))
-            .transpose()?
-            .flatten()
+            .and_then(|face| {
+                tolerate_attention_error(attention_features(&frame, face, &mut face_landmarker))
+            })
             .and_then(|features| classifier.classify(features));
 
         let high_confidence = classification.as_ref().is_some_and(|classification| {
@@ -1073,6 +1079,13 @@ fn track_with_focus(
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn transient_attention_errors_become_unknown_observations() {
+        let error = Err::<Option<u8>, _>(eyre!("degenerate eye axis"));
+        assert_eq!(tolerate_attention_error(error), None);
+        assert_eq!(tolerate_attention_error(Ok(Some(7))), Some(7));
+    }
 
     #[test]
     fn command_definition_is_valid() {
