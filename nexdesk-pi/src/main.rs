@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use attention::{AttentionClassifier, AttentionTracker};
+use attention::{AttentionClassifier, AttentionTracker, PresenceTracker, PresenceTransition};
 use bluer::Address;
 use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
@@ -260,6 +260,14 @@ enum Command {
         #[arg(long, default_value_t = 200)]
         sample_interval_ms: u64,
 
+        /// Enter low-power presence probing after this many seconds without a face.
+        #[arg(long, default_value = "10")]
+        idle_after_seconds: NonZeroU64,
+
+        /// Seconds between face-presence probes while nobody is present.
+        #[arg(long, default_value = "5")]
+        idle_probe_seconds: NonZeroU64,
+
         /// Continuous normal-confidence attention required before changing focus.
         #[arg(long, default_value_t = 300)]
         dwell_ms: u64,
@@ -467,6 +475,8 @@ fn main() -> Result<()> {
             fast_maximum_distance,
             fast_minimum_margin,
             sample_interval_ms,
+            idle_after_seconds,
+            idle_probe_seconds,
             dwell_ms,
             fast_dwell_ms,
             cooldown_ms,
@@ -483,6 +493,10 @@ fn main() -> Result<()> {
                 fast_maximum_distance,
                 fast_minimum_margin,
                 sample_interval: Duration::from_millis(sample_interval_ms),
+                presence: Some(PresenceOptions {
+                    idle_after: Duration::from_secs(idle_after_seconds.get()),
+                    probe_interval: Duration::from_secs(idle_probe_seconds.get()),
+                }),
                 dwell: Duration::from_millis(dwell_ms),
                 fast_dwell: Duration::from_millis(fast_dwell_ms),
                 cooldown: Duration::from_millis(cooldown_ms),
@@ -556,6 +570,7 @@ fn main() -> Result<()> {
                 fast_maximum_distance: maximum_distance,
                 fast_minimum_margin: minimum_margin,
                 sample_interval: Duration::ZERO,
+                presence: None,
                 dwell: Duration::from_millis(dwell_ms),
                 fast_dwell: Duration::from_millis(dwell_ms),
                 cooldown: Duration::from_millis(cooldown_ms),
@@ -922,6 +937,12 @@ fn destinations(left_host: Address, right_host: Address) -> Vec<Destination> {
     ]
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PresenceOptions {
+    idle_after: Duration,
+    probe_interval: Duration,
+}
+
 struct TrackOptions {
     frames: Option<NonZeroU32>,
     inference_width: NonZeroU32,
@@ -930,6 +951,7 @@ struct TrackOptions {
     fast_maximum_distance: f32,
     fast_minimum_margin: f32,
     sample_interval: Duration,
+    presence: Option<PresenceOptions>,
     dwell: Duration,
     fast_dwell: Duration,
     cooldown: Duration,
@@ -1012,6 +1034,9 @@ fn track_with_focus(
     )?;
     let mut face_landmarker = AttentionMesh::load_embedded()?;
     let started = Instant::now();
+    let mut presence = options
+        .presence
+        .map(|presence| PresenceTracker::new(presence.idle_after));
     let mut frame_number = 0_u32;
 
     while options
@@ -1022,7 +1047,22 @@ fn track_with_focus(
         frame_number += 1;
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, options.inference_width.get())?;
-        let classification = primary_face(&detections)
+        let face = primary_face(&detections);
+        if let Some(presence) = presence.as_mut() {
+            match presence.observe(face.is_some(), started.elapsed()) {
+                PresenceTransition::EnteredIdle => println!(
+                    "presence state=idle probe_interval_seconds={}",
+                    options
+                        .presence
+                        .expect("presence options exist")
+                        .probe_interval
+                        .as_secs()
+                ),
+                PresenceTransition::BecameActive => println!("presence state=active"),
+                PresenceTransition::None => {}
+            }
+        }
+        let classification = face
             .and_then(|face| {
                 tolerate_attention_error(attention_features(&frame, face, &mut face_landmarker))
             })
@@ -1066,11 +1106,15 @@ fn track_with_focus(
             handle_focus(&change.current)?;
         }
 
-        thread::sleep(
+        let next_interval = if presence.as_ref().is_some_and(PresenceTracker::is_idle) {
             options
-                .sample_interval
-                .saturating_sub(sample_started.elapsed()),
-        );
+                .presence
+                .expect("presence options exist")
+                .probe_interval
+        } else {
+            options.sample_interval
+        };
+        thread::sleep(next_interval.saturating_sub(sample_started.elapsed()));
     }
 
     println!(
@@ -1230,6 +1274,8 @@ mod tests {
                 fast_maximum_distance,
                 fast_minimum_margin,
                 sample_interval_ms,
+                idle_after_seconds,
+                idle_probe_seconds,
                 dwell_ms,
                 fast_dwell_ms,
                 cooldown_ms,
@@ -1247,6 +1293,8 @@ mod tests {
                 assert_eq!(fast_maximum_distance, 2.0);
                 assert_eq!(fast_minimum_margin, 2.0);
                 assert_eq!(sample_interval_ms, 200);
+                assert_eq!(idle_after_seconds.get(), 10);
+                assert_eq!(idle_probe_seconds.get(), 5);
                 assert_eq!(dwell_ms, 300);
                 assert_eq!(fast_dwell_ms, 100);
                 assert_eq!(cooldown_ms, 500);

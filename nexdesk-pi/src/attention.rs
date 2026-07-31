@@ -7,6 +7,51 @@ use crate::{
     vision::{HeadFeatures, HEAD_FEATURE_COUNT},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresenceTransition {
+    None,
+    EnteredIdle,
+    BecameActive,
+}
+
+#[derive(Debug, Clone)]
+pub struct PresenceTracker {
+    last_present: Duration,
+    idle_after: Duration,
+    idle: bool,
+}
+
+impl PresenceTracker {
+    pub fn new(idle_after: Duration) -> Self {
+        Self {
+            last_present: Duration::ZERO,
+            idle_after,
+            idle: false,
+        }
+    }
+
+    pub fn observe(&mut self, present: bool, now: Duration) -> PresenceTransition {
+        if present {
+            self.last_present = now;
+            return if std::mem::take(&mut self.idle) {
+                PresenceTransition::BecameActive
+            } else {
+                PresenceTransition::None
+            };
+        }
+        if !self.idle && now.saturating_sub(self.last_present) >= self.idle_after {
+            self.idle = true;
+            PresenceTransition::EnteredIdle
+        } else {
+            PresenceTransition::None
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.idle
+    }
+}
+
 const FEATURE_SCALE_FLOORS: [f32; HEAD_FEATURE_COUNT] = [
     0.04, // nose_x
     0.05, // nose_y
@@ -232,6 +277,40 @@ mod tests {
             .unwrap(),
         );
         calibration
+    }
+
+    #[test]
+    fn presence_enters_idle_after_continuous_absence() {
+        let mut presence = PresenceTracker::new(Duration::from_secs(10));
+        assert_eq!(
+            presence.observe(false, Duration::from_secs(9)),
+            PresenceTransition::None
+        );
+        assert!(!presence.is_idle());
+        assert_eq!(
+            presence.observe(false, Duration::from_secs(10)),
+            PresenceTransition::EnteredIdle
+        );
+        assert!(presence.is_idle());
+    }
+
+    #[test]
+    fn presence_wakes_immediately_when_a_face_returns() {
+        let mut presence = PresenceTracker::new(Duration::from_secs(10));
+        presence.observe(true, Duration::from_secs(5));
+        assert_eq!(
+            presence.observe(false, Duration::from_secs(14)),
+            PresenceTransition::None
+        );
+        assert_eq!(
+            presence.observe(false, Duration::from_secs(15)),
+            PresenceTransition::EnteredIdle
+        );
+        assert_eq!(
+            presence.observe(true, Duration::from_secs(16)),
+            PresenceTransition::BecameActive
+        );
+        assert!(!presence.is_idle());
     }
 
     #[test]

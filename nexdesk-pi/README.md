@@ -204,6 +204,8 @@ The router starts with no selected host and suppresses keyboard output until the
 
 The persistent Linux CI service captures and hardware-decodes H.264 at 1920×1080 for usable iris detail, uses 640-pixel face detection, and targets the camera's full 30 Hz cadence with CUDA inference for both neural networks. Close classifications (distance at most 2.0 and the normal accepted margin of at least 0.5) switch on their first accepted sample. More distant classifications require continuous confirmation for at least 100 ms. The service applies no additional cooldown; confidence gating and ambiguity rejection remain active. Matching calibration and routing resolution preserves landmark accuracy while moving the dominant inference work off the CPU.
 
+After ten continuous seconds without a detected face, routing enters low-power presence mode. The camera stream remains open to avoid multi-second H.264/NVDEC startup latency, but YuNet runs on only one current frame every five seconds and the face landmarker remains idle. Detecting a face resumes full-rate recognition immediately on that probe. The keyboard remains routed to its last destination, and force-switch shortcuts continue to work while vision is idle.
+
 ## Persistent event log
 
 Follow routing, transport, vision, and service-lifecycle events independently of the systemd journal:
