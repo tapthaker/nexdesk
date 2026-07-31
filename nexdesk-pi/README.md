@@ -172,11 +172,11 @@ Run the complete attention-directed keyboard router with both paired host addres
 ```bash
 /usr/local/bin/nexdesk-pi route \
   --width 1280 --height 720 \
-  --inference-width 480 \
+  --inference-width 640 \
   --sample-interval-ms 100 \
   --dwell-ms 200 --cooldown-ms 300 \
   --left-host E8:BF:B8:59:59:06 \
   --right-host 68:5E:DD:55:7F:56
 ```
 
-The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. The persistent service uses 480-pixel inference at 10 Hz with a 200 ms dwell, yielding a typical 200–300 ms switch while avoiding sustained multi-core load on the passively cooled Pi.
+The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. The persistent service uses the same 640-pixel inference resolution as calibration, sampled at 10 Hz with a 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while yielding a typical 200–300 ms switch.
