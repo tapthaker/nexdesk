@@ -1,5 +1,7 @@
 use std::{
     collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -40,6 +42,7 @@ pub struct ServerOptions {
 pub struct RoutingOptions {
     pub destinations: Vec<Destination>,
     pub selected: String,
+    pub route_state: Option<PathBuf>,
     pub input: CaptureOptions,
 }
 
@@ -288,6 +291,9 @@ async fn serve_routing_loop(
         .collect::<Result<Vec<_>>>()?;
     let mut router = KeyboardRouter::new(options.destinations)?;
     let initial_actions = router.select(&options.selected)?;
+    if let Some(path) = options.route_state.as_deref() {
+        publish_selected(path, &options.selected)?;
+    }
     println!("keyboard-route selected={} state=initial", options.selected);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
@@ -386,6 +392,9 @@ async fn serve_routing_loop(
                             for action in actions {
                                 dispatch(&mut peers, action);
                             }
+                            if let Some(path) = options.route_state.as_deref() {
+                                publish_selected(path, &label)?;
+                            }
                             println!("keyboard-route selected={label} source=shortcut state=switched");
                         }
                     }
@@ -481,6 +490,26 @@ async fn connect_hid_host(
     let control = connect_channel(local_address, remote_address, HID_CONTROL_PSM).await?;
     let interrupt = connect_channel(local_address, remote_address, HID_INTERRUPT_PSM).await?;
     Ok((control, interrupt))
+}
+
+fn publish_selected(path: &Path, label: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).wrap_err_with(|| {
+            format!(
+                "failed to create route-state directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, format!("{label}\n")).wrap_err_with(|| {
+        format!(
+            "failed to write temporary route state {}",
+            temporary.display()
+        )
+    })?;
+    fs::rename(&temporary, path)
+        .wrap_err_with(|| format!("failed to publish route state {}", path.display()))
 }
 
 fn dispatch(peers: &mut BTreeMap<String, PeerChannel>, action: RouteAction) {
@@ -672,6 +701,20 @@ mod tests {
         );
         assert_eq!(select_adapter_name("hci0", &adapters), Some("hci0"));
         assert_eq!(select_adapter_name("hci9", &adapters), None);
+    }
+
+    #[test]
+    fn publishes_route_state_atomically() {
+        let directory =
+            std::env::temp_dir().join(format!("nexdesk-route-state-test-{}", std::process::id()));
+        let path = directory.join("selected");
+        let _ = fs::remove_dir_all(&directory);
+
+        publish_selected(&path, "right").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "right\n");
+        assert!(!path.with_extension("tmp").exists());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

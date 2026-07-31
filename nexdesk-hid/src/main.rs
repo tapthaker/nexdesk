@@ -50,6 +50,10 @@ enum Command {
         /// Initial destination, either left or right.
         #[arg(long, default_value = "left")]
         selected: String,
+
+        /// File updated atomically whenever the selected destination changes.
+        #[arg(long)]
+        route_state: Option<PathBuf>,
     },
 
     /// Run the Bluetooth HID server, optionally opening a bounded pairing window.
@@ -98,6 +102,7 @@ fn main() -> Result<()> {
             left_host,
             right_host,
             selected,
+            route_state,
         } => bluetooth_hid::serve_routed(
             ServerOptions {
                 adapter,
@@ -107,6 +112,7 @@ fn main() -> Result<()> {
             RoutingOptions {
                 destinations: destinations(left_host, right_host),
                 selected,
+                route_state,
                 input: CaptureOptions { device, name },
             },
         )?,

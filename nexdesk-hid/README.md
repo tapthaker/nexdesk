@@ -9,7 +9,7 @@
 
 The bracket press is consumed. Switching releases every key on the old destination, clears held-key state, and initializes the new destination with an all-keys-released report. Any key held during a switch must be released and pressed again.
 
-Both outbound HID connections stay open, so switching does not wait for Bluetooth reconnection. Keyboard reports never travel over the network.
+Both outbound HID connections stay open, so switching does not wait for Bluetooth reconnection. Keyboard reports never travel over the network. The service atomically publishes the current destination to `/run/nexdesk-hid/selected` so an isolated trackpad service can follow the same manual selection.
 
 ## Active hardware
 
@@ -68,7 +68,8 @@ sudo /usr/local/bin/nexdesk-hid route \
   --adapter 88:A2:9E:5E:6D:88 \
   --left-host E8:BF:B8:59:59:06 \
   --right-host 68:5E:DD:55:7F:56 \
-  --selected left
+  --selected left \
+  --route-state /run/nexdesk-hid/selected
 ```
 
 Monitor SliceMK events without grabbing it:
