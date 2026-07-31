@@ -12,8 +12,6 @@ use color_eyre::eyre::Result;
 use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
 use routing::Destination;
 
-const DEFAULT_ALIAS: &str = "Nexdesk Input";
-
 #[derive(Debug, Parser)]
 #[command(version, about = "Low-latency manual Bluetooth HID keyboard switch")]
 struct Cli {
@@ -30,7 +28,7 @@ enum Command {
         adapter: String,
 
         /// Bluetooth name advertised to host computers.
-        #[arg(long, default_value = DEFAULT_ALIAS)]
+        #[arg(long, default_value = "Nexdesk Keyboard")]
         alias: String,
 
         /// Input event device path; omit to discover the device by name.
@@ -40,10 +38,6 @@ enum Command {
         /// Exact input device name used for automatic discovery.
         #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
         name: String,
-
-        /// Apple Magic Trackpad Bluetooth address.
-        #[arg(long)]
-        trackpad: Address,
 
         /// Bluetooth address selected by Command/Super+[.
         #[arg(long)]
@@ -65,7 +59,7 @@ enum Command {
         adapter: String,
 
         /// Bluetooth name advertised to host computers.
-        #[arg(long, default_value = DEFAULT_ALIAS)]
+        #[arg(long, default_value = "Nexdesk Keyboard")]
         alias: String,
 
         /// Enable discovery and pairing for this many seconds.
@@ -101,7 +95,6 @@ fn main() -> Result<()> {
             alias,
             device,
             name,
-            trackpad,
             left_host,
             right_host,
             selected,
@@ -114,7 +107,6 @@ fn main() -> Result<()> {
             RoutingOptions {
                 destinations: destinations(left_host, right_host),
                 selected,
-                trackpad,
                 input: CaptureOptions { device, name },
             },
         )?,
@@ -171,8 +163,6 @@ mod tests {
         let cli = Cli::try_parse_from([
             "nexdesk-hid",
             "route",
-            "--trackpad",
-            "00:81:2A:90:96:9A",
             "--left-host",
             "E8:BF:B8:59:59:06",
             "--right-host",
@@ -183,7 +173,6 @@ mod tests {
             Command::Route {
                 adapter,
                 name,
-                trackpad,
                 left_host,
                 right_host,
                 selected,
@@ -191,7 +180,6 @@ mod tests {
             } => {
                 assert_eq!(adapter, "hci0");
                 assert_eq!(name, DEFAULT_KEYBOARD_NAME);
-                assert_eq!(trackpad.to_string(), "00:81:2A:90:96:9A");
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
                 assert_eq!(selected, "left");

@@ -95,12 +95,6 @@ impl KeyboardRouter {
         self.selected.as_deref()
     }
 
-    pub fn selected_address(&self) -> Option<&str> {
-        self.destinations
-            .get(self.selected.as_ref()?)
-            .map(String::as_str)
-    }
-
     pub fn select(&mut self, label: &str) -> Result<Vec<RouteAction>> {
         let Some(new_address) = self.destinations.get(label).cloned() else {
             bail!("no routing destination is configured for label {label:?}");
