@@ -18,7 +18,6 @@ use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
 
 use crate::{
-    event_log,
     hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
     routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
@@ -38,16 +37,9 @@ pub struct ServerOptions {
     pub pairing_window: Option<Duration>,
 }
 
-pub enum SelectionUpdate {
-    Focus(String),
-    Failed(String),
-}
-
 pub struct RoutingOptions {
     pub destinations: Vec<Destination>,
-    pub selected: Option<String>,
-    pub selection_updates: Option<std::sync::mpsc::Receiver<SelectionUpdate>>,
-    pub manual_override: Duration,
+    pub selected: String,
     pub input: CaptureOptions,
 }
 
@@ -255,9 +247,7 @@ async fn serve_transport_loop(
 #[derive(Debug)]
 enum RouterEvent {
     Key { code: u16, value: i32 },
-    Selection(String),
     InputFailed(String),
-    SelectionFailed(String),
 }
 
 struct PeerChannel {
@@ -283,7 +273,6 @@ async fn serve_routing_loop(
     local_address: Address,
     options: RoutingOptions,
 ) -> Result<()> {
-    let manual_override = options.manual_override;
     let remote_addresses = options
         .destinations
         .iter()
@@ -297,14 +286,8 @@ async fn serve_routing_loop(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut router = KeyboardRouter::new(options.destinations)?;
-    let initial_actions = if let Some(selected) = &options.selected {
-        let actions = router.select(selected)?;
-        println!("keyboard-route selected={selected} state=initial");
-        actions
-    } else {
-        println!("keyboard-route selected=none state=waiting-for-attention");
-        Vec::new()
-    };
+    let initial_actions = router.select(&options.selected)?;
+    println!("keyboard-route selected={} state=initial", options.selected);
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let input_event_tx = event_tx.clone();
@@ -322,27 +305,6 @@ async fn serve_routing_loop(
         })
         .wrap_err("failed to start the keyboard input thread")?;
 
-    if let Some(selection_updates) = options.selection_updates {
-        let selection_event_tx = event_tx;
-        std::thread::Builder::new()
-            .name("attention-selection".to_owned())
-            .spawn(move || {
-                for update in selection_updates {
-                    let event = match update {
-                        SelectionUpdate::Focus(label) => RouterEvent::Selection(label),
-                        SelectionUpdate::Failed(error) => RouterEvent::SelectionFailed(error),
-                    };
-                    if selection_event_tx.send(event).is_err() {
-                        return;
-                    }
-                }
-                let _ = selection_event_tx.send(RouterEvent::SelectionFailed(
-                    "attention selection source stopped unexpectedly".to_owned(),
-                ));
-            })
-            .wrap_err("failed to start the attention selection thread")?;
-    }
-
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
     let next_connection_id = Arc::new(AtomicU64::new(1));
     for remote_address in remote_addresses {
@@ -355,7 +317,6 @@ async fn serve_routing_loop(
     }
 
     let mut peers: BTreeMap<String, PeerChannel> = BTreeMap::new();
-    let mut manual_override_until = None;
     for action in initial_actions {
         dispatch(&mut peers, action);
     }
@@ -397,34 +358,14 @@ async fn serve_routing_loop(
                         KeyRouting::None => {}
                         KeyRouting::Report(action) => dispatch(&mut peers, action),
                         KeyRouting::Force { label, actions } => {
-                            event_log::focus(&label);
                             for action in actions {
                                 dispatch(&mut peers, action);
                             }
-                            manual_override_until = Some(tokio::time::Instant::now() + manual_override);
-                            println!(
-                                "keyboard-route selected={label} source=shortcut override_ms={} state=forced-correction",
-                                manual_override.as_millis()
-                            );
+                            println!("keyboard-route selected={label} source=shortcut state=switched");
                         }
                     }
                 }
-                Some(RouterEvent::Selection(label)) => {
-                    if manual_override_until.is_some_and(|until| tokio::time::Instant::now() < until) {
-                        println!("keyboard-route attention={label} state=ignored-during-manual-override");
-                        continue;
-                    }
-                    manual_override_until = None;
-                    let previous = router.selected().unwrap_or("none").to_owned();
-                    for action in router.select(&label)? {
-                        dispatch(&mut peers, action);
-                    }
-                    if previous != label {
-                        println!("keyboard-route previous={previous} selected={label} state=switched");
-                    }
-                }
                 Some(RouterEvent::InputFailed(error)) => bail!("keyboard input failed: {error}"),
-                Some(RouterEvent::SelectionFailed(error)) => bail!("attention selection failed: {error}"),
                 None => bail!("keyboard routing event sources stopped unexpectedly"),
             },
             result = tokio::signal::ctrl_c() => {
@@ -645,7 +586,7 @@ fn service_record(product: &str) -> String {
     <sequence><uuid value="0x0011" /></sequence>
   </sequence></sequence></attribute>
   <attribute id="0x0100"><text value="{product}" /></attribute>
-  <attribute id="0x0101"><text value="Attention-aware Bluetooth keyboard" /></attribute>
+  <attribute id="0x0101"><text value="Manual Bluetooth keyboard switch" /></attribute>
   <attribute id="0x0102"><text value="Nexdesk" /></attribute>
   <attribute id="0x0200"><uint16 value="0x0100" /></attribute>
   <attribute id="0x0201"><uint16 value="0x0111" /></attribute>

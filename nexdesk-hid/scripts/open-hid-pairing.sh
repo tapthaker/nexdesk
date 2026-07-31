@@ -14,7 +14,7 @@ ssh "$HOST" "set -e
     sudo systemctl stop nexdesk-hid.service nexdesk-hid-pairing.service 2>/dev/null || true
     sudo systemctl reset-failed nexdesk-hid-pairing.service 2>/dev/null || true
     sudo systemd-run --collect --unit=nexdesk-hid-pairing \
-        /usr/local/bin/nexdesk-pi hid-server --adapter '$ADAPTER' \
+        /usr/local/bin/nexdesk-hid hid-server --adapter '$ADAPTER' \
         --pairing-seconds '$PAIRING_SECONDS'"
 
 printf 'Opened Nexdesk Keyboard pairing on %s for %s seconds.\n' \

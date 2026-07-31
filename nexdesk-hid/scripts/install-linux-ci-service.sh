@@ -18,10 +18,6 @@ ssh "$HOST" 'set -e
     rm -f /tmp/bluetooth-nexdesk-hid.conf /tmp/nexdesk-hid.service
     sudo systemctl daemon-reload
     sudo systemctl restart bluetooth.service
-    sudo systemctl enable nexdesk-hid.service'
+    sudo systemctl enable --now nexdesk-hid.service'
 
-cat <<EOF
-Installed nexdesk-hid.service on $HOST without starting it.
-Pair the SliceMK and output computers, calibrate both displays, then start it with:
-  ssh $HOST sudo systemctl start nexdesk-hid.service
-EOF
+printf 'Installed and started nexdesk-hid.service on %s.\n' "$HOST"

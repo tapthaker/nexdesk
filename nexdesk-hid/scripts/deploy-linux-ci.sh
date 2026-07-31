@@ -2,7 +2,7 @@
 set -euo pipefail
 
 HOST=${NEXDESK_LINUX_HOST:-tapan-linux-ci}
-REMOTE_DIR=${NEXDESK_LINUX_BUILD_DIR:-nexdesk-pi}
+REMOTE_DIR=${NEXDESK_LINUX_BUILD_DIR:-nexdesk-hid}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CRATE_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
@@ -13,9 +13,8 @@ rsync -az --delete \
 ssh "$HOST" "set -e
     . \"\$HOME/.cargo/env\"
     cd \"\$HOME/$REMOTE_DIR\"
-    (cd models && sha256sum --check SHA256SUMS)
     cargo build --release --locked
-    checksum=\$(sha256sum target/release/nexdesk-pi | awk '{print \$1}')
-    sudo install -o root -g root -m 0755 target/release/nexdesk-pi /usr/local/bin/nexdesk-pi
-    test \"\$(sha256sum /usr/local/bin/nexdesk-pi | awk '{print \$1}')\" = \"\$checksum\"
+    checksum=\$(sha256sum target/release/nexdesk-hid | awk '{print \$1}')
+    sudo install -o root -g root -m 0755 target/release/nexdesk-hid /usr/local/bin/nexdesk-hid
+    test \"\$(sha256sum /usr/local/bin/nexdesk-hid | awk '{print \$1}')\" = \"\$checksum\"
     printf 'Deployed native binary %s to %s\\n' \"\$checksum\" '$HOST'"

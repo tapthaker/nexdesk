@@ -90,13 +90,14 @@ impl KeyboardRouter {
         })
     }
 
+    #[cfg(test)]
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
     }
 
     pub fn select(&mut self, label: &str) -> Result<Vec<RouteAction>> {
         let Some(new_address) = self.destinations.get(label).cloned() else {
-            bail!("no routing destination is configured for attention label {label:?}");
+            bail!("no routing destination is configured for label {label:?}");
         };
         if self.selected.as_deref() == Some(label) {
             return Ok(Vec::new());
@@ -357,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_an_unconfigured_attention_label_without_switching() {
+    fn rejects_an_unconfigured_label_without_switching() {
         let mut router = router();
         router.select("left").unwrap();
         assert!(router.select("center").is_err());

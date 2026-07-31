@@ -1,0 +1,13 @@
+[Unit]
+Description=Nexdesk manual Bluetooth HID keyboard switch
+After=bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nexdesk-hid route --adapter 6C:4C:BC:B5:44:FE --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56 --selected left
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

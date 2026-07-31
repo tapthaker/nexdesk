@@ -1,0 +1,15 @@
+[package]
+name = "nexdesk-hid"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "Low-latency manual Bluetooth HID keyboard switch"
+license = "MIT"
+
+[dependencies]
+bluer = { version = "0.17", features = ["bluetoothd", "l2cap", "rfcomm"] }
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+dbus = { version = "0.9", features = ["vendored"] }
+evdev = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
