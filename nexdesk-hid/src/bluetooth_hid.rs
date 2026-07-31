@@ -294,32 +294,39 @@ async fn serve_routing_loop(
     let input_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("keyboard-input".to_owned())
-        .spawn(move || loop {
-            let ready_tx = input_event_tx.clone();
-            let callback_tx = input_event_tx.clone();
-            let result = input::capture(
-                options.input.clone(),
-                move || {
-                    ready_tx
-                        .send(RouterEvent::InputConnected)
-                        .map_err(|_| eyre!("keyboard router stopped"))
-                },
-                move |code, value| {
-                    callback_tx
-                        .send(RouterEvent::Key { code, value })
-                        .map_err(|_| eyre!("keyboard router stopped"))
-                },
-            );
-            let error = result
-                .map(|()| "keyboard capture stopped unexpectedly".to_owned())
-                .unwrap_or_else(|error| format!("{error:#}"));
-            if input_event_tx
-                .send(RouterEvent::InputDisconnected(error))
-                .is_err()
-            {
-                return;
+        .spawn(move || {
+            let mut waiting_reported = false;
+            loop {
+                let mut connected = false;
+                let ready_tx = input_event_tx.clone();
+                let callback_tx = input_event_tx.clone();
+                let result = input::capture(
+                    options.input.clone(),
+                    || {
+                        connected = true;
+                        ready_tx
+                            .send(RouterEvent::InputConnected)
+                            .map_err(|_| eyre!("keyboard router stopped"))
+                    },
+                    move |code, value| {
+                        callback_tx
+                            .send(RouterEvent::Key { code, value })
+                            .map_err(|_| eyre!("keyboard router stopped"))
+                    },
+                );
+                let error = result
+                    .map(|()| "keyboard capture stopped unexpectedly".to_owned())
+                    .unwrap_or_else(|error| format!("{error:#}"));
+                if (connected || !waiting_reported)
+                    && input_event_tx
+                        .send(RouterEvent::InputDisconnected(error))
+                        .is_err()
+                {
+                    return;
+                }
+                waiting_reported = true;
+                std::thread::sleep(Duration::from_secs(1));
             }
-            std::thread::sleep(Duration::from_secs(1));
         })
         .wrap_err("failed to start the keyboard input thread")?;
 
