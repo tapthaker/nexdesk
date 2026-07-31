@@ -95,7 +95,7 @@ impl Camera {
 
 fn nvdec_pipeline(config: CameraConfig) -> String {
     format!(
-        "v4l2src device=/dev/video{} io-mode=mmap ! video/x-h264,width={},height={},framerate={}/1 ! h264parse ! nvh264dec ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=BGR ! cudadownload ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false",
+        "v4l2src device=/dev/video{} io-mode=mmap ! video/x-h264,width={},height={},framerate={}/1 ! h264parse ! nvh264dec max-display-delay=0 ! cudaconvertscale ! video/x-raw(memory:CUDAMemory),format=BGR ! cudadownload ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false",
         config.device, config.width, config.height, config.fps
     )
 }
@@ -140,7 +140,7 @@ mod tests {
         let pipeline = nvdec_pipeline(valid_config());
         assert!(pipeline.contains("device=/dev/video0"));
         assert!(pipeline.contains("video/x-h264,width=640,height=480,framerate=30/1"));
-        assert!(pipeline.contains("nvh264dec"));
+        assert!(pipeline.contains("nvh264dec max-display-delay=0"));
         assert!(pipeline.contains("video/x-raw(memory:CUDAMemory),format=BGR"));
         assert!(pipeline.ends_with("appsink drop=true max-buffers=1 sync=false"));
     }
