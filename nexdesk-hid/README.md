@@ -59,6 +59,8 @@ Override the duration with `NEXDESK_HID_PAIRING_SECONDS`. The pairing server adv
 
 BlueZ's Classic `input` plugin normally owns the HID control and interrupt PSMs. `systemd/bluetooth-nexdesk-hid.conf` disables only that plugin. BlueZ BLE HOG support remains enabled to receive the SliceMK.
 
+BlueZ's SDP profile registry is shared by all controllers. HID and PnP service records are therefore registered only during explicit pairing windows. Normal routing keeps the adapter-specific L2CAP listeners active without advertising either identity's descriptor on the other controller.
+
 ## Commands
 
 Run the switch directly:

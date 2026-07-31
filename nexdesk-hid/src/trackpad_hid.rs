@@ -91,28 +91,43 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
     } else {
         None
     };
-    let _pnp_profile = session
-        .register_profile(Profile {
-            uuid: PNP_REGISTRATION_UUID,
-            name: Some("Apple Magic Trackpad identity".to_owned()),
-            service_record: Some(pnp_service_record()),
-            ..Default::default()
-        })
-        .await
-        .wrap_err("failed to register the Magic Trackpad PnP identity")?;
-    let _profile = session
-        .register_profile(Profile {
-            uuid: PROFILE_REGISTRATION_UUID,
-            name: Some(options.alias.clone()),
-            role: Some(Role::Server),
-            require_authentication: Some(true),
-            require_authorization: Some(false),
-            auto_connect: Some(true),
-            service_record: Some(service_record(&options.alias)),
-            ..Default::default()
-        })
-        .await
-        .wrap_err("failed to register the trackpad HID profile")?;
+    // BlueZ advertises registered profiles on every controller. Keep the Apple
+    // records scoped in time to explicit trackpad pairing windows; bonded hosts
+    // reconnect directly to the address and PSMs without another SDP query.
+    let _pnp_profile = if options.pairing_window.is_some() {
+        Some(
+            session
+                .register_profile(Profile {
+                    uuid: PNP_REGISTRATION_UUID,
+                    name: Some("Apple Magic Trackpad identity".to_owned()),
+                    service_record: Some(pnp_service_record()),
+                    ..Default::default()
+                })
+                .await
+                .wrap_err("failed to register the Magic Trackpad PnP identity")?,
+        )
+    } else {
+        None
+    };
+    let _profile = if options.pairing_window.is_some() {
+        Some(
+            session
+                .register_profile(Profile {
+                    uuid: PROFILE_REGISTRATION_UUID,
+                    name: Some(options.alias.clone()),
+                    role: Some(Role::Server),
+                    require_authentication: Some(true),
+                    require_authorization: Some(false),
+                    auto_connect: Some(true),
+                    service_record: Some(service_record(&options.alias)),
+                    ..Default::default()
+                })
+                .await
+                .wrap_err("failed to register the trackpad HID profile")?,
+        )
+    } else {
+        None
+    };
 
     let address = adapter
         .address()

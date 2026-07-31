@@ -121,26 +121,41 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .await
         .wrap_err("failed to set Bluetooth alias")?;
 
-    let _agent = session
-        .register_agent(Agent {
-            request_default: true,
-            ..Default::default()
-        })
-        .await
-        .wrap_err("failed to register the Bluetooth pairing agent")?;
-    let _profile = session
-        .register_profile(Profile {
-            uuid: PROFILE_REGISTRATION_UUID,
-            name: Some(options.alias.clone()),
-            role: Some(Role::Server),
-            require_authentication: Some(true),
-            require_authorization: Some(false),
-            auto_connect: Some(true),
-            service_record: Some(service_record(&options.alias)),
-            ..Default::default()
-        })
-        .await
-        .wrap_err("failed to register the Bluetooth HID profile")?;
+    // BlueZ's profile registry is global across controllers. Advertise SDP only
+    // during an explicit pairing window so the keyboard and trackpad identities
+    // cannot leak their descriptors onto each other's adapter.
+    let _agent = if options.pairing_window.is_some() {
+        Some(
+            session
+                .register_agent(Agent {
+                    request_default: true,
+                    ..Default::default()
+                })
+                .await
+                .wrap_err("failed to register the Bluetooth pairing agent")?,
+        )
+    } else {
+        None
+    };
+    let _profile = if options.pairing_window.is_some() {
+        Some(
+            session
+                .register_profile(Profile {
+                    uuid: PROFILE_REGISTRATION_UUID,
+                    name: Some(options.alias.clone()),
+                    role: Some(Role::Server),
+                    require_authentication: Some(true),
+                    require_authorization: Some(false),
+                    auto_connect: Some(true),
+                    service_record: Some(service_record(&options.alias)),
+                    ..Default::default()
+                })
+                .await
+                .wrap_err("failed to register the Bluetooth HID profile")?,
+        )
+    } else {
+        None
+    };
 
     let address = adapter
         .address()
