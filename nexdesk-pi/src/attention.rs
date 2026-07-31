@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use color_eyre::eyre::{bail, Result};
 
@@ -57,13 +57,17 @@ impl AttentionClassifier {
     }
 
     pub fn classify(&self, features: HeadFeatures) -> Option<Classification> {
-        let mut distances = self
-            .profiles
-            .iter()
-            .map(|profile| (profile, profile_distance(profile, features)))
-            .collect::<Vec<_>>();
+        let mut nearest_by_label = HashMap::<&str, f32>::new();
+        for profile in &self.profiles {
+            let distance = profile_distance(profile, features);
+            nearest_by_label
+                .entry(&profile.label)
+                .and_modify(|nearest| *nearest = nearest.min(distance))
+                .or_insert(distance);
+        }
+        let mut distances = nearest_by_label.into_iter().collect::<Vec<_>>();
         distances.sort_unstable_by(|left, right| left.1.total_cmp(&right.1));
-        let (profile, distance) = distances[0];
+        let (label, distance) = distances[0];
         if !distance.is_finite() || distance > self.maximum_distance {
             return None;
         }
@@ -75,7 +79,7 @@ impl AttentionClassifier {
             return None;
         }
         Some(Classification {
-            label: profile.label.clone(),
+            label: label.to_owned(),
             distance,
             margin,
         })
@@ -237,6 +241,24 @@ mod tests {
         let classification = classifier.classify(features(-0.98)).unwrap();
         assert_eq!(classification.label, "left");
         assert!(classification.distance < 1.0);
+        assert!(classification.margin > 1.0);
+    }
+
+    #[test]
+    fn compares_margin_between_labels_not_same_label_prototypes() {
+        let mut calibration = calibration();
+        calibration.upsert(
+            CalibrationProfile::from_prototype_samples(
+                "left".to_owned(),
+                "right-edge".to_owned(),
+                &[features(0.5)],
+            )
+            .unwrap(),
+        );
+        let classifier = AttentionClassifier::new(&calibration, 4.0, 0.5).unwrap();
+        let classification = classifier.classify(features(0.5)).unwrap();
+        assert_eq!(classification.label, "left");
+        assert_eq!(classification.distance, 0.0);
         assert!(classification.margin > 1.0);
     }
 

@@ -10,10 +10,17 @@ use serde::{Deserialize, Serialize};
 use crate::vision::{HeadFeatures, HEAD_FEATURE_COUNT};
 
 pub const CALIBRATION_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_PROTOTYPE: &str = "center";
+
+fn default_prototype() -> String {
+    DEFAULT_PROTOTYPE.to_owned()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalibrationProfile {
     pub label: String,
+    #[serde(default = "default_prototype")]
+    pub prototype: String,
     pub sample_count: u32,
     pub mean: HeadFeatures,
     pub standard_deviation: HeadFeatures,
@@ -21,7 +28,16 @@ pub struct CalibrationProfile {
 
 impl CalibrationProfile {
     pub fn from_samples(label: String, samples: &[HeadFeatures]) -> Result<Self> {
+        Self::from_prototype_samples(label, DEFAULT_PROTOTYPE.to_owned(), samples)
+    }
+
+    pub fn from_prototype_samples(
+        label: String,
+        prototype: String,
+        samples: &[HeadFeatures],
+    ) -> Result<Self> {
         validate_label(&label)?;
+        validate_prototype(&prototype)?;
         if samples.is_empty() {
             bail!("calibration requires at least one face sample");
         }
@@ -57,6 +73,7 @@ impl CalibrationProfile {
 
         Ok(Self {
             label,
+            prototype,
             sample_count: samples.len() as u32,
             mean: HeadFeatures::from_array(mean.map(|value| value as f32)),
             standard_deviation: HeadFeatures::from_array(standard_deviation),
@@ -99,17 +116,16 @@ impl CalibrationSet {
     }
 
     pub fn upsert(&mut self, profile: CalibrationProfile) {
-        if let Some(existing) = self
-            .profiles
-            .iter_mut()
-            .find(|existing| existing.label == profile.label)
-        {
+        if let Some(existing) = self.profiles.iter_mut().find(|existing| {
+            existing.label == profile.label && existing.prototype == profile.prototype
+        }) {
             *existing = profile;
         } else {
             self.profiles.push(profile);
-            self.profiles
-                .sort_unstable_by(|left, right| left.label.cmp(&right.label));
         }
+        self.profiles.sort_unstable_by(|left, right| {
+            (&left.label, &left.prototype).cmp(&(&right.label, &right.prototype))
+        });
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -146,11 +162,19 @@ impl CalibrationSet {
 }
 
 pub fn validate_label(label: &str) -> Result<()> {
-    if label.trim() != label || label.is_empty() {
-        bail!("calibration label must be non-empty and have no surrounding whitespace");
+    validate_name(label, "calibration label")
+}
+
+fn validate_prototype(prototype: &str) -> Result<()> {
+    validate_name(prototype, "calibration prototype")
+}
+
+fn validate_name(value: &str, description: &str) -> Result<()> {
+    if value.trim() != value || value.is_empty() {
+        bail!("{description} must be non-empty and have no surrounding whitespace");
     }
-    if label.len() > 64 || label.chars().any(char::is_control) {
-        bail!("calibration label must be at most 64 bytes and contain no control characters");
+    if value.len() > 64 || value.chars().any(char::is_control) {
+        bail!("{description} must be at most 64 bytes and contain no control characters");
     }
     Ok(())
 }
@@ -174,6 +198,7 @@ mod tests {
             &[features(1.0), features(2.0), features(3.0)],
         )
         .unwrap();
+        assert_eq!(profile.prototype, "center");
         assert_eq!(profile.sample_count, 3);
         assert_eq!(profile.mean, features(2.0));
         assert_eq!(profile.standard_deviation, features(1.0));
@@ -190,19 +215,34 @@ mod tests {
     }
 
     #[test]
-    fn upserts_and_sorts_profiles() {
+    fn upserts_and_sorts_profiles_by_label_and_prototype() {
         let mut calibration = CalibrationSet::default();
         let right = CalibrationProfile::from_samples("right".to_owned(), &[features(2.0)]).unwrap();
         let left = CalibrationProfile::from_samples("left".to_owned(), &[features(1.0)]).unwrap();
+        let left_edge = CalibrationProfile::from_prototype_samples(
+            "left".to_owned(),
+            "left-edge".to_owned(),
+            &[features(0.0)],
+        )
+        .unwrap();
         let updated_left =
             CalibrationProfile::from_samples("left".to_owned(), &[features(3.0)]).unwrap();
         calibration.upsert(right);
         calibration.upsert(left);
+        calibration.upsert(left_edge.clone());
         calibration.upsert(updated_left.clone());
 
-        assert_eq!(calibration.profiles.len(), 2);
+        assert_eq!(calibration.profiles.len(), 3);
         assert_eq!(calibration.profiles[0], updated_left);
-        assert_eq!(calibration.profiles[1].label, "right");
+        assert_eq!(calibration.profiles[1], left_edge);
+        assert_eq!(calibration.profiles[2].label, "right");
+    }
+
+    #[test]
+    fn defaults_old_profiles_to_center_prototype() {
+        let json = r#"{"label":"left","sample_count":1,"mean":{"nose_x":0.0,"nose_y":0.0,"mouth_x":0.0,"mouth_y":0.0,"roll_radians":0.0,"face_center_x":0.0,"face_center_y":0.0,"face_width":0.0},"standard_deviation":{"nose_x":0.0,"nose_y":0.0,"mouth_x":0.0,"mouth_y":0.0,"roll_radians":0.0,"face_center_x":0.0,"face_center_y":0.0,"face_width":0.0}}"#;
+        let profile: CalibrationProfile = serde_json::from_str(json).unwrap();
+        assert_eq!(profile.prototype, "center");
     }
 
     #[test]

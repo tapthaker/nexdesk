@@ -152,6 +152,39 @@ enum Command {
         output: PathBuf,
     },
 
+    /// Learn three personalized gaze prototypes while sweeping across one display.
+    CalibrateSweep {
+        /// Stable destination name, normally left or right.
+        label: String,
+
+        #[command(flatten)]
+        camera: CameraArgs,
+
+        /// Number of alternating edge-to-edge gaze sweeps.
+        #[arg(long, default_value = "5")]
+        swipes: NonZeroU32,
+
+        /// Seconds allowed for each edge-to-edge sweep.
+        #[arg(long, default_value = "3")]
+        seconds_per_swipe: NonZeroU64,
+
+        /// Seconds to wait before starting the first sweep.
+        #[arg(long, default_value_t = 3)]
+        settle_seconds: u64,
+
+        /// Maximum frame width passed to YuNet.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+
+        /// Path to the YuNet ONNX model.
+        #[arg(long, default_value = DEFAULT_MODEL_PATH)]
+        model: PathBuf,
+
+        /// Calibration JSON file to create or update.
+        #[arg(long, default_value = DEFAULT_CALIBRATION_PATH)]
+        output: PathBuf,
+    },
+
     /// Present the Pi as a Bluetooth Classic HID keyboard.
     HidServer {
         /// BlueZ adapter name.
@@ -385,6 +418,27 @@ fn main() -> Result<()> {
             inference_width,
             model,
             output,
+        )?,
+        Command::CalibrateSweep {
+            label,
+            camera,
+            swipes,
+            seconds_per_swipe,
+            settle_seconds,
+            inference_width,
+            model,
+            output,
+        } => calibrate_sweep(
+            label,
+            camera,
+            SweepCalibrationOptions {
+                swipes,
+                seconds_per_swipe,
+                settle_seconds,
+                inference_width,
+                model,
+                output,
+            },
         )?,
         Command::HidServer {
             adapter,
@@ -702,6 +756,7 @@ fn calibrate(
     let maximum_attempts = sample_count.get().saturating_mul(5);
     let mut samples = Vec::with_capacity(required_samples);
     for attempt in 1..=maximum_attempts {
+        let sample_started = Instant::now();
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, inference_width.get())?;
         if let Some(features) = primary_face(&detections)
@@ -726,6 +781,7 @@ fn calibrate(
                 samples.len()
             );
         }
+        thread::sleep(Duration::from_millis(200).saturating_sub(sample_started.elapsed()));
     }
 
     let profile = CalibrationProfile::from_samples(label.clone(), &samples)?;
@@ -736,6 +792,109 @@ fn calibrate(
         "saved calibration label={label} samples={} path={}",
         samples.len(),
         output.display()
+    );
+    Ok(())
+}
+
+struct SweepCalibrationOptions {
+    swipes: NonZeroU32,
+    seconds_per_swipe: NonZeroU64,
+    settle_seconds: u64,
+    inference_width: NonZeroU32,
+    model: PathBuf,
+    output: PathBuf,
+}
+
+fn calibrate_sweep(
+    label: String,
+    camera_args: CameraArgs,
+    options: SweepCalibrationOptions,
+) -> Result<()> {
+    validate_label(&label)?;
+    let sweep_duration = Duration::from_secs(options.seconds_per_swipe.get())
+        .checked_mul(options.swipes.get())
+        .ok_or_else(|| eyre!("calibration sweep duration is too large"))?;
+    let mut camera = Camera::open(camera_args.into())?;
+    let mut detector = load_detector(
+        &options.model,
+        Size::new(camera_args.width as i32, camera_args.height as i32),
+    )?;
+    let mut face_landmarker = AttentionMesh::load_embedded()?;
+
+    println!(
+        "Look at the LEFT edge of display '{label}'. After {} seconds, sweep steadily to the opposite edge in {} seconds, reverse direction at each edge, and complete {} edge-to-edge swipes.",
+        options.settle_seconds,
+        options.seconds_per_swipe,
+        options.swipes,
+    );
+    io::stdout().flush()?;
+    thread::sleep(Duration::from_secs(options.settle_seconds));
+
+    let started = Instant::now();
+    let mut samples = Vec::new();
+    let mut announced_swipe = 0_u32;
+    while started.elapsed() < sweep_duration {
+        let sample_started = Instant::now();
+        let frame = camera.read()?;
+        let detections = detector.detect_resized(&frame, options.inference_width.get())?;
+        if let Some(features) = primary_face(&detections)
+            .map(|face| attention_features(&frame, face, &mut face_landmarker))
+            .transpose()?
+            .flatten()
+        {
+            samples.push(features);
+        }
+        let elapsed_swipes = (started.elapsed().as_secs() / options.seconds_per_swipe.get()) as u32;
+        let elapsed_swipes = elapsed_swipes.min(options.swipes.get());
+        if elapsed_swipes > announced_swipe {
+            announced_swipe = elapsed_swipes;
+            println!(
+                "calibration label={label} swipes={announced_swipe}/{} samples={}",
+                options.swipes,
+                samples.len()
+            );
+            io::stdout().flush()?;
+        }
+        thread::sleep(Duration::from_millis(200).saturating_sub(sample_started.elapsed()));
+    }
+
+    if samples.len() < 15 {
+        bail!(
+            "calibration sweep collected only {} valid face-and-iris samples; at least 15 are required",
+            samples.len()
+        );
+    }
+    samples.sort_unstable_by(|left, right| left.gaze_horizontal.total_cmp(&right.gaze_horizontal));
+    let gaze_span = samples.last().unwrap().gaze_horizontal - samples[0].gaze_horizontal;
+    if !gaze_span.is_finite() || gaze_span < 0.025 {
+        bail!(
+            "calibration sweep iris range {gaze_span:.4} is too small; move your gaze between both display edges"
+        );
+    }
+
+    let first_boundary = samples.len() / 3;
+    let second_boundary = samples.len() * 2 / 3;
+    let groups = [
+        ("left-edge", &samples[..first_boundary]),
+        ("center", &samples[first_boundary..second_boundary]),
+        ("right-edge", &samples[second_boundary..]),
+    ];
+    let mut calibration = CalibrationSet::load(&options.output)?;
+    for (prototype, group) in groups {
+        let profile =
+            CalibrationProfile::from_prototype_samples(label.clone(), prototype.to_owned(), group)?;
+        println!(
+            "calibration label={label} prototype={prototype} samples={} gaze_horizontal={:.4}",
+            profile.sample_count, profile.mean.gaze_horizontal
+        );
+        calibration.upsert(profile);
+    }
+    calibration.save(&options.output)?;
+    println!(
+        "saved calibration label={label} prototypes=3 swipes={} samples={} gaze_span={gaze_span:.4} path={}",
+        options.swipes,
+        samples.len(),
+        options.output.display()
     );
     Ok(())
 }
@@ -1157,6 +1316,33 @@ mod tests {
                 assert!(hid_reports);
             }
             _ => panic!("expected input-monitor command"),
+        }
+    }
+
+    #[test]
+    fn parses_calibration_sweep_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "calibrate-sweep", "left"]).unwrap();
+        match cli.command {
+            Command::CalibrateSweep {
+                label,
+                camera,
+                swipes,
+                seconds_per_swipe,
+                settle_seconds,
+                inference_width,
+                output,
+                ..
+            } => {
+                assert_eq!(label, "left");
+                assert_eq!(camera.width, 640);
+                assert_eq!(camera.height, 480);
+                assert_eq!(swipes.get(), 5);
+                assert_eq!(seconds_per_swipe.get(), 3);
+                assert_eq!(settle_seconds, 3);
+                assert_eq!(inference_width.get(), 640);
+                assert_eq!(output, PathBuf::from(DEFAULT_CALIBRATION_PATH));
+            }
+            _ => panic!("expected calibrate-sweep command"),
         }
     }
 

@@ -105,16 +105,16 @@ Each output line reports the number of faces, confidence, bounding box, five fac
 
 ## Display calibration
 
-Calibrate each display from the normal seated position. After the three-second settling period, continue looking naturally near the center of the named display until collection finishes:
+Calibrate three personalized gaze regions per display from the normal seated position. Begin at the named display's left edge. After the three-second settling period, sweep steadily to the right edge in three seconds, reverse at each edge, and complete five edge-to-edge swipes:
 
 ```bash
-ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate left \
-  --width 1920 --height 1080
-ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate right \
-  --width 1920 --height 1080
+ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate-sweep left \
+  --width 1920 --height 1080 --swipes 5
+ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate-sweep right \
+  --width 1920 --height 1080 --swipes 5
 ```
 
-Each command collects 60 valid face-and-iris samples and creates or replaces that display's profile in `/var/lib/nexdesk/calibration.json`. Labels may be any stable display names up to 64 bytes. The file contains the sample mean and standard deviation for normalized head pose and iris position and is installed atomically. Use the same capture resolution for calibration and routing.
+Each command sorts the valid samples by normalized horizontal iris position and stores three prototypes—left edge, center, and right edge—for that destination in `/var/lib/nexdesk/calibration.json`. Classification selects the nearest prototype for each destination before comparing destinations, so prototypes from the same display never compete in the ambiguity margin. The command rejects sweeps without enough iris movement. Labels may be any stable display names up to 64 bytes, and the file is installed atomically. Use the same capture resolution for calibration and routing. The older `calibrate` command remains available when a single center prototype is desired.
 
 ## Keyboard input diagnostics
 
