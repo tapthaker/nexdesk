@@ -174,12 +174,12 @@ Run the complete attention-directed keyboard router with both paired host addres
 /usr/local/bin/nexdesk-pi route \
   --width 1920 --height 1080 \
   --inference-width 640 \
-  --sample-interval-ms 100 \
-  --dwell-ms 200 --fast-dwell-ms 100 --cooldown-ms 300 \
+  --sample-interval-ms 150 \
+  --dwell-ms 200 --fast-dwell-ms 100 --cooldown-ms 100 \
   --left-host E8:BF:B8:59:59:06 \
   --right-host 68:5E:DD:55:7F:56
 ```
 
 The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. Press Command/Super+`[` to force `left` or Command/Super+`]` to force `right`; the bracket event is consumed and automatic changes are ignored for two seconds. These events are also correction markers for future labeled gaze capture.
 
-The persistent service captures at 1920×1080 for usable iris detail, uses 640-pixel face detection, and samples at 10 Hz. High-confidence classifications (distance at most 2.0 and margin at least 2.0) use a 100 ms fast dwell for a typical 100–200 ms switch; other accepted classifications retain the 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while the two-speed dwell avoids making borderline classifications equally aggressive.
+The persistent service captures at 1920×1080 for usable iris detail, uses 640-pixel face detection, and samples at about 6.7 Hz. Its 100 ms cooldown permits quick corrections while still suppressing immediate reversals. High-confidence classifications (distance at most 2.0 and margin at least 2.0) use a 100 ms fast dwell for a typical 100–200 ms switch; other accepted classifications retain the 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while the two-speed dwell avoids making borderline classifications equally aggressive.
