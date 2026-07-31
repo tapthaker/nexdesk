@@ -133,7 +133,7 @@ Present the Pi as a Bluetooth Classic keyboard using BlueZ and the controller's 
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/install-hid-service.sh
 ```
 
-BlueZ's Classic `input` plugin normally owns the standard HID PSMs. The installer disables only that plugin; the separate BLE HOG profile remains enabled to receive the SliceMK. Restarting BlueZ disconnects the physical keyboard, so it may need one Wi-Fi-off reconnect after installation.
+BlueZ's Classic `input` plugin normally owns the standard HID PSMs. The installer disables only that plugin; the separate BLE HOG profile remains enabled to receive the SliceMK. The deployed split-radio layout uses built-in `hci0` for virtual HID output and a TP-Link UB500 at `hci1` for SliceMK input, avoiding onboard Wi-Fi/Bluetooth coexistence failures.
 
 The persistent service starts with discovery and new pairing disabled. Open an explicit three-minute pairing window when adding a computer:
 
@@ -167,4 +167,14 @@ ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi track \
 
 The tracker emits a `focus` line after attention remains on a display for 300 ms and enforces a 500 ms cooldown between changes. Distant poses and classifications without a clear advantage over the next-nearest display are treated as unknown and reset the pending dwell period. Use `--verbose` to inspect every classification, normalized distance, and margin; use `--frames N` for bounded diagnostics.
 
-Exclusive input capture and attention-directed HID report forwarding will be added as separate, tested changes.
+Run the complete attention-directed keyboard router with both paired host addresses:
+
+```bash
+/usr/local/bin/nexdesk-pi route \
+  --width 1280 --height 720 \
+  --sample-interval-ms 200 \
+  --left-host E8:BF:B8:59:59:06 \
+  --right-host 68:5E:DD:55:7F:56
+```
+
+The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. The persistent service samples inference at 5 Hz; with a 300 ms dwell this switches after roughly 400 ms while avoiding sustained multi-core load on the passively cooled Pi.

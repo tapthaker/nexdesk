@@ -11,6 +11,7 @@ use std::{
     io::{self, Write},
     num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -20,7 +21,7 @@ use bluer::Address;
 use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
-use color_eyre::eyre::{bail, Result};
+use color_eyre::eyre::{bail, eyre, Result};
 use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
 use opencv::{core::Size, prelude::MatTraitConst};
 use routing::Destination;
@@ -137,6 +138,72 @@ enum Command {
         /// Enable pairing and discovery for this many seconds.
         #[arg(long)]
         pairing_seconds: Option<NonZeroU64>,
+    },
+
+    /// Route the physical keyboard to the host selected by calibrated attention.
+    Route {
+        #[command(flatten)]
+        camera: CameraArgs,
+
+        /// BlueZ adapter used for virtual HID output.
+        #[arg(long, default_value = "hci0")]
+        adapter: String,
+
+        /// Bluetooth name advertised to host computers.
+        #[arg(long, default_value = "Nexdesk Keyboard")]
+        alias: String,
+
+        /// Input event device path; omit to discover the device by name.
+        #[arg(long = "input-device")]
+        input_device: Option<PathBuf>,
+
+        /// Exact input device name used for automatic discovery.
+        #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
+        name: String,
+
+        /// Bluetooth address routed by the left attention label.
+        #[arg(long)]
+        left_host: Address,
+
+        /// Bluetooth address routed by the right attention label.
+        #[arg(long)]
+        right_host: Address,
+
+        /// Maximum frame width passed to YuNet.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+
+        /// Maximum normalized distance accepted as a calibrated display.
+        #[arg(long, default_value_t = 4.0)]
+        maximum_distance: f32,
+
+        /// Minimum distance advantage over the next-nearest display.
+        #[arg(long, default_value_t = 0.5)]
+        minimum_margin: f32,
+
+        /// Minimum interval between attention inference samples.
+        #[arg(long, default_value_t = 200)]
+        sample_interval_ms: u64,
+
+        /// Continuous attention required before changing focus.
+        #[arg(long, default_value_t = 300)]
+        dwell_ms: u64,
+
+        /// Minimum time between focus changes.
+        #[arg(long, default_value_t = 500)]
+        cooldown_ms: u64,
+
+        /// Print every per-frame classification in addition to focus changes.
+        #[arg(long)]
+        verbose: bool,
+
+        /// Path to the YuNet ONNX model.
+        #[arg(long, default_value = DEFAULT_MODEL_PATH)]
+        model: PathBuf,
+
+        /// Calibration JSON file to load.
+        #[arg(long, default_value = DEFAULT_CALIBRATION_PATH)]
+        calibration: PathBuf,
     },
 
     /// Forward the physical keyboard exclusively to one Bluetooth host.
@@ -276,6 +343,48 @@ fn main() -> Result<()> {
             alias,
             pairing_window: pairing_seconds.map(|seconds| Duration::from_secs(seconds.get())),
         })?,
+        Command::Route {
+            camera,
+            adapter,
+            alias,
+            input_device,
+            name,
+            left_host,
+            right_host,
+            inference_width,
+            maximum_distance,
+            minimum_margin,
+            sample_interval_ms,
+            dwell_ms,
+            cooldown_ms,
+            verbose,
+            model,
+            calibration,
+        } => route(
+            camera,
+            TrackOptions {
+                frames: None,
+                inference_width,
+                maximum_distance,
+                minimum_margin,
+                sample_interval: Duration::from_millis(sample_interval_ms),
+                dwell: Duration::from_millis(dwell_ms),
+                cooldown: Duration::from_millis(cooldown_ms),
+                verbose,
+                model,
+                calibration,
+            },
+            bluetooth_hid::ServerOptions {
+                adapter,
+                alias,
+                pairing_window: None,
+            },
+            CaptureOptions {
+                device: input_device,
+                name,
+            },
+            destinations(left_host, right_host),
+        )?,
         Command::RouteKeyboard {
             adapter,
             alias,
@@ -291,17 +400,9 @@ fn main() -> Result<()> {
                 pairing_window: None,
             },
             bluetooth_hid::RoutingOptions {
-                destinations: vec![
-                    Destination {
-                        label: "left".to_owned(),
-                        address: left_host.to_string(),
-                    },
-                    Destination {
-                        label: "right".to_owned(),
-                        address: right_host.to_string(),
-                    },
-                ],
-                selected,
+                destinations: destinations(left_host, right_host),
+                selected: Some(selected),
+                selection_updates: None,
                 input: CaptureOptions { device, name },
             },
         )?,
@@ -334,6 +435,7 @@ fn main() -> Result<()> {
                 inference_width,
                 maximum_distance,
                 minimum_margin,
+                sample_interval: Duration::ZERO,
                 dwell: Duration::from_millis(dwell_ms),
                 cooldown: Duration::from_millis(cooldown_ms),
                 verbose,
@@ -471,11 +573,25 @@ fn calibrate(
     Ok(())
 }
 
+fn destinations(left_host: Address, right_host: Address) -> Vec<Destination> {
+    vec![
+        Destination {
+            label: "left".to_owned(),
+            address: left_host.to_string(),
+        },
+        Destination {
+            label: "right".to_owned(),
+            address: right_host.to_string(),
+        },
+    ]
+}
+
 struct TrackOptions {
     frames: Option<NonZeroU32>,
     inference_width: NonZeroU32,
     maximum_distance: f32,
     minimum_margin: f32,
+    sample_interval: Duration,
     dwell: Duration,
     cooldown: Duration,
     verbose: bool,
@@ -483,7 +599,48 @@ struct TrackOptions {
     calibration: PathBuf,
 }
 
+fn route(
+    camera_args: CameraArgs,
+    track_options: TrackOptions,
+    server_options: bluetooth_hid::ServerOptions,
+    input_options: CaptureOptions,
+    destinations: Vec<Destination>,
+) -> Result<()> {
+    let (selection_tx, selection_rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("attention-tracker".to_owned())
+        .spawn(move || {
+            let callback_tx = selection_tx.clone();
+            if let Err(error) = track_with_focus(camera_args, track_options, move |label| {
+                callback_tx
+                    .send(bluetooth_hid::SelectionUpdate::Focus(label.to_owned()))
+                    .map_err(|_| eyre!("keyboard router stopped"))
+            }) {
+                let _ =
+                    selection_tx.send(bluetooth_hid::SelectionUpdate::Failed(format!("{error:#}")));
+            }
+        })?;
+
+    bluetooth_hid::serve_routed(
+        server_options,
+        bluetooth_hid::RoutingOptions {
+            destinations,
+            selected: None,
+            selection_updates: Some(selection_rx),
+            input: input_options,
+        },
+    )
+}
+
 fn track(camera_args: CameraArgs, options: TrackOptions) -> Result<()> {
+    track_with_focus(camera_args, options, |_| Ok(()))
+}
+
+fn track_with_focus(
+    camera_args: CameraArgs,
+    options: TrackOptions,
+    mut handle_focus: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     let calibration = CalibrationSet::load(&options.calibration)?;
     let classifier = AttentionClassifier::new(
         &calibration,
@@ -504,6 +661,7 @@ fn track(camera_args: CameraArgs, options: TrackOptions) -> Result<()> {
         .frames
         .is_none_or(|maximum| frame_number < maximum.get())
     {
+        let sample_started = Instant::now();
         frame_number += 1;
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, options.inference_width.get())?;
@@ -536,7 +694,14 @@ fn track(camera_args: CameraArgs, options: TrackOptions) -> Result<()> {
                 change.current
             );
             io::stdout().flush()?;
+            handle_focus(&change.current)?;
         }
+
+        thread::sleep(
+            options
+                .sample_interval
+                .saturating_sub(sample_started.elapsed()),
+        );
     }
 
     println!(
@@ -630,6 +795,48 @@ mod tests {
                 assert_eq!(pairing_seconds, None);
             }
             _ => panic!("expected hid-server command"),
+        }
+    }
+
+    #[test]
+    fn parses_attention_route_defaults() {
+        let cli = Cli::try_parse_from([
+            "nexdesk-pi",
+            "route",
+            "--left-host",
+            "E8:BF:B8:59:59:06",
+            "--right-host",
+            "68:5E:DD:55:7F:56",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Route {
+                camera,
+                adapter,
+                input_device,
+                name,
+                left_host,
+                right_host,
+                inference_width,
+                sample_interval_ms,
+                dwell_ms,
+                cooldown_ms,
+                calibration,
+                ..
+            } => {
+                assert_eq!(camera.width, 640);
+                assert_eq!(adapter, "hci0");
+                assert_eq!(input_device, None);
+                assert_eq!(name, DEFAULT_KEYBOARD_NAME);
+                assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
+                assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
+                assert_eq!(inference_width.get(), 640);
+                assert_eq!(sample_interval_ms, 200);
+                assert_eq!(dwell_ms, 300);
+                assert_eq!(cooldown_ms, 500);
+                assert_eq!(calibration, PathBuf::from(DEFAULT_CALIBRATION_PATH));
+            }
+            _ => panic!("expected route command"),
         }
     }
 

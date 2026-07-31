@@ -1,10 +1,18 @@
-use std::{collections::BTreeMap, process::Command, time::Duration};
+use std::{
+    collections::BTreeMap,
+    process::Command,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use bluer::{
     agent::Agent,
-    l2cap::{SeqPacket, SeqPacketListener, SocketAddr},
+    l2cap::{SeqPacket, SeqPacketListener, Socket, SocketAddr},
     rfcomm::{Profile, Role},
-    AddressType, Uuid,
+    Address, AddressType, Uuid,
 };
 use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
@@ -29,9 +37,15 @@ pub struct ServerOptions {
     pub pairing_window: Option<Duration>,
 }
 
+pub enum SelectionUpdate {
+    Focus(String),
+    Failed(String),
+}
+
 pub struct RoutingOptions {
     pub destinations: Vec<Destination>,
-    pub selected: String,
+    pub selected: Option<String>,
+    pub selection_updates: Option<std::sync::mpsc::Receiver<SelectionUpdate>>,
     pub input: CaptureOptions,
 }
 
@@ -161,7 +175,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
     );
 
     if let Some(routing) = routing {
-        serve_routing_loop(&control, &interrupt, routing).await?;
+        serve_routing_loop(&control, &interrupt, address, routing).await?;
     } else {
         serve_transport_loop(&control, &interrupt).await?;
     }
@@ -197,41 +211,107 @@ async fn serve_transport_loop(
 }
 
 #[derive(Debug)]
-enum InputEvent {
+enum RouterEvent {
     Key { code: u16, value: i32 },
-    Failed(String),
+    Selection(String),
+    InputFailed(String),
+    SelectionFailed(String),
+}
+
+struct PeerChannel {
+    id: u64,
+    reports: mpsc::UnboundedSender<KeyboardReport>,
+}
+
+enum PeerEvent {
+    Connected {
+        address: String,
+        id: u64,
+        reports: mpsc::UnboundedSender<KeyboardReport>,
+    },
+    Disconnected {
+        address: String,
+        id: u64,
+    },
 }
 
 async fn serve_routing_loop(
     control: &SeqPacketListener,
     interrupt: &SeqPacketListener,
+    local_address: Address,
     options: RoutingOptions,
 ) -> Result<()> {
+    let remote_addresses = options
+        .destinations
+        .iter()
+        .map(|destination| {
+            destination.address.parse::<Address>().wrap_err_with(|| {
+                format!(
+                    "invalid Bluetooth address for routing destination {:?}",
+                    destination.label
+                )
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut router = KeyboardRouter::new(options.destinations)?;
-    let initial_actions = router.select(&options.selected)?;
-    println!(
-        "keyboard-route selected={} state=initial",
-        router
-            .selected()
-            .expect("initial routing selection was applied")
-    );
+    let initial_actions = if let Some(selected) = &options.selected {
+        let actions = router.select(selected)?;
+        println!("keyboard-route selected={selected} state=initial");
+        actions
+    } else {
+        println!("keyboard-route selected=none state=waiting-for-attention");
+        Vec::new()
+    };
 
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let input_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("keyboard-input".to_owned())
         .spawn(move || {
-            let event_tx = input_tx.clone();
+            let callback_tx = input_event_tx.clone();
             if let Err(error) = input::capture(options.input, move |code, value| {
-                event_tx
-                    .send(InputEvent::Key { code, value })
+                callback_tx
+                    .send(RouterEvent::Key { code, value })
                     .map_err(|_| eyre!("keyboard router stopped"))
             }) {
-                let _ = input_tx.send(InputEvent::Failed(format!("{error:#}")));
+                let _ = input_event_tx.send(RouterEvent::InputFailed(format!("{error:#}")));
             }
         })
         .wrap_err("failed to start the keyboard input thread")?;
 
-    let mut peers: BTreeMap<String, mpsc::UnboundedSender<KeyboardReport>> = BTreeMap::new();
+    if let Some(selection_updates) = options.selection_updates {
+        let selection_event_tx = event_tx;
+        std::thread::Builder::new()
+            .name("attention-selection".to_owned())
+            .spawn(move || {
+                for update in selection_updates {
+                    let event = match update {
+                        SelectionUpdate::Focus(label) => RouterEvent::Selection(label),
+                        SelectionUpdate::Failed(error) => RouterEvent::SelectionFailed(error),
+                    };
+                    if selection_event_tx.send(event).is_err() {
+                        return;
+                    }
+                }
+                let _ = selection_event_tx.send(RouterEvent::SelectionFailed(
+                    "attention selection source stopped unexpectedly".to_owned(),
+                ));
+            })
+            .wrap_err("failed to start the attention selection thread")?;
+    }
+
+    let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+    let next_connection_id = Arc::new(AtomicU64::new(1));
+    for remote_address in remote_addresses {
+        tokio::spawn(maintain_outbound_host(
+            local_address,
+            remote_address,
+            next_connection_id.clone(),
+            peer_event_tx.clone(),
+        ));
+    }
+
+    let mut peers: BTreeMap<String, PeerChannel> = BTreeMap::new();
     for action in initial_actions {
         dispatch(&mut peers, action);
     }
@@ -246,19 +326,45 @@ async fn serve_routing_loop(
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept an HID interrupt connection")?;
                 let peer = peer.addr.to_string();
-                println!("bluetooth-hid peer={peer} channel=interrupt state=connected");
+                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                println!("bluetooth-hid peer={peer} channel=interrupt direction=inbound state=connected");
                 let (report_tx, report_rx) = mpsc::unbounded_channel();
-                peers.insert(peer.clone(), report_tx);
-                tokio::spawn(handle_routed_interrupt(socket, peer, report_rx));
+                peers.insert(peer.clone(), PeerChannel { id, reports: report_tx });
+                let disconnected_tx = peer_event_tx.clone();
+                tokio::spawn(async move {
+                    handle_routed_interrupt(socket, peer.clone(), report_rx).await;
+                    let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
+                });
             }
-            event = input_rx.recv() => match event {
-                Some(InputEvent::Key { code, value }) => {
+            event = peer_event_rx.recv() => match event {
+                Some(PeerEvent::Connected { address, id, reports }) => {
+                    peers.insert(address, PeerChannel { id, reports });
+                }
+                Some(PeerEvent::Disconnected { address, id }) => {
+                    if peers.get(&address).is_some_and(|peer| peer.id == id) {
+                        peers.remove(&address);
+                    }
+                }
+                None => bail!("Bluetooth host connection manager stopped unexpectedly"),
+            },
+            event = event_rx.recv() => match event {
+                Some(RouterEvent::Key { code, value }) => {
                     if let Some(action) = router.apply_linux_key(code, value) {
                         dispatch(&mut peers, action);
                     }
                 }
-                Some(InputEvent::Failed(error)) => bail!("keyboard input failed: {error}"),
-                None => bail!("keyboard input thread stopped unexpectedly"),
+                Some(RouterEvent::Selection(label)) => {
+                    let previous = router.selected().unwrap_or("none").to_owned();
+                    for action in router.select(&label)? {
+                        dispatch(&mut peers, action);
+                    }
+                    if previous != label {
+                        println!("keyboard-route previous={previous} selected={label} state=switched");
+                    }
+                }
+                Some(RouterEvent::InputFailed(error)) => bail!("keyboard input failed: {error}"),
+                Some(RouterEvent::SelectionFailed(error)) => bail!("attention selection failed: {error}"),
+                None => bail!("keyboard routing event sources stopped unexpectedly"),
             },
             result = tokio::signal::ctrl_c() => {
                 result.wrap_err("failed to listen for the shutdown signal")?;
@@ -269,18 +375,88 @@ async fn serve_routing_loop(
     }
 }
 
-fn dispatch(
-    peers: &mut BTreeMap<String, mpsc::UnboundedSender<KeyboardReport>>,
-    action: RouteAction,
+async fn maintain_outbound_host(
+    local_address: Address,
+    remote_address: Address,
+    next_connection_id: Arc<AtomicU64>,
+    peer_events: mpsc::UnboundedSender<PeerEvent>,
 ) {
-    let Some(sender) = peers.get(&action.address) else {
+    let peer = remote_address.to_string();
+    loop {
+        match connect_hid_host(local_address, remote_address).await {
+            Ok((control, interrupt)) => {
+                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                let (report_tx, report_rx) = mpsc::unbounded_channel();
+                if peer_events
+                    .send(PeerEvent::Connected {
+                        address: peer.clone(),
+                        id,
+                        reports: report_tx,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                println!(
+                    "bluetooth-hid peer={peer} channels=control,interrupt direction=outbound state=connected"
+                );
+
+                tokio::select! {
+                    _ = handle_control(control, peer.clone()) => {}
+                    _ = handle_routed_interrupt(interrupt, peer.clone(), report_rx) => {}
+                }
+                let _ = peer_events.send(PeerEvent::Disconnected {
+                    address: peer.clone(),
+                    id,
+                });
+            }
+            Err(error) => {
+                eprintln!(
+                    "bluetooth-hid peer={peer} direction=outbound state=retry error={error:#}"
+                );
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn connect_hid_host(
+    local_address: Address,
+    remote_address: Address,
+) -> Result<(SeqPacket, SeqPacket)> {
+    async fn connect_channel(
+        local_address: Address,
+        remote_address: Address,
+        psm: u16,
+    ) -> Result<SeqPacket> {
+        let socket = Socket::<SeqPacket>::new_seq_packet()
+            .wrap_err("failed to create an outbound L2CAP socket")?;
+        socket
+            .bind(SocketAddr::new(local_address, AddressType::BrEdr, 0))
+            .wrap_err("failed to bind an outbound L2CAP socket to the HID adapter")?;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.connect(SocketAddr::new(remote_address, AddressType::BrEdr, psm)),
+        )
+        .await
+        .wrap_err_with(|| format!("timed out connecting outbound HID PSM 0x{psm:04x}"))?
+        .wrap_err_with(|| format!("failed to connect outbound HID PSM 0x{psm:04x}"))
+    }
+
+    let control = connect_channel(local_address, remote_address, HID_CONTROL_PSM).await?;
+    let interrupt = connect_channel(local_address, remote_address, HID_INTERRUPT_PSM).await?;
+    Ok((control, interrupt))
+}
+
+fn dispatch(peers: &mut BTreeMap<String, PeerChannel>, action: RouteAction) {
+    let Some(peer) = peers.get(&action.address) else {
         eprintln!(
             "keyboard-route destination={} reason={:?} state=unavailable",
             action.address, action.reason
         );
         return;
     };
-    if sender.send(action.report).is_err() {
+    if peer.reports.send(action.report).is_err() {
         peers.remove(&action.address);
         eprintln!(
             "keyboard-route destination={} reason={:?} state=disconnected",
