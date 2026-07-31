@@ -2,6 +2,7 @@ mod bluetooth_hid;
 mod hid;
 mod input;
 mod routing;
+mod trackpad_hid;
 
 use std::{num::NonZeroU32, path::PathBuf, time::Duration};
 
@@ -71,6 +72,48 @@ enum Command {
         pairing_seconds: Option<NonZeroU32>,
     },
 
+    /// Route a physical Magic Trackpad through an isolated Bluetooth identity.
+    TrackpadRoute {
+        /// BlueZ adapter name or permanent Bluetooth address.
+        #[arg(long)]
+        adapter: String,
+
+        /// Bluetooth name advertised to host computers.
+        #[arg(long, default_value = "Nexdesk Trackpad")]
+        alias: String,
+
+        /// Physical Apple Magic Trackpad Bluetooth address.
+        #[arg(long)]
+        trackpad: Address,
+
+        /// Bluetooth address selected by Command/Super+[.
+        #[arg(long)]
+        left_host: Address,
+
+        /// Bluetooth address selected by Command/Super+].
+        #[arg(long)]
+        right_host: Address,
+
+        /// Route-state file published by the keyboard service.
+        #[arg(long, default_value = "/run/nexdesk-hid/selected")]
+        route_state: PathBuf,
+    },
+
+    /// Run the isolated trackpad HID server for a bounded pairing window.
+    TrackpadServer {
+        /// BlueZ adapter name or permanent Bluetooth address.
+        #[arg(long)]
+        adapter: String,
+
+        /// Bluetooth name advertised to host computers.
+        #[arg(long, default_value = "Nexdesk Trackpad")]
+        alias: String,
+
+        /// Enable discovery and pairing for this many seconds.
+        #[arg(long)]
+        pairing_seconds: Option<NonZeroU32>,
+    },
+
     /// Print SliceMK events without taking exclusive control of the keyboard.
     InputMonitor {
         /// Input event device path; omit to discover the device by name.
@@ -121,6 +164,35 @@ fn main() -> Result<()> {
             alias,
             pairing_seconds,
         } => bluetooth_hid::serve(ServerOptions {
+            adapter,
+            alias,
+            pairing_window: pairing_seconds
+                .map(|seconds| Duration::from_secs(u64::from(seconds.get()))),
+        })?,
+        Command::TrackpadRoute {
+            adapter,
+            alias,
+            trackpad,
+            left_host,
+            right_host,
+            route_state,
+        } => trackpad_hid::serve_routed(
+            trackpad_hid::ServerOptions {
+                adapter,
+                alias,
+                pairing_window: None,
+            },
+            trackpad_hid::RoutingOptions {
+                destinations: destinations(left_host, right_host),
+                trackpad,
+                route_state,
+            },
+        )?,
+        Command::TrackpadServer {
+            adapter,
+            alias,
+            pairing_seconds,
+        } => trackpad_hid::serve(trackpad_hid::ServerOptions {
             adapter,
             alias,
             pairing_window: pairing_seconds
@@ -191,6 +263,36 @@ mod tests {
                 assert_eq!(selected, "left");
             }
             _ => panic!("expected route command"),
+        }
+    }
+
+    #[test]
+    fn parses_trackpad_route() {
+        let cli = Cli::try_parse_from([
+            "nexdesk-hid",
+            "trackpad-route",
+            "--adapter",
+            "6C:4C:BC:B5:44:FE",
+            "--trackpad",
+            "00:81:2A:90:96:9A",
+            "--left-host",
+            "E8:BF:B8:59:59:06",
+            "--right-host",
+            "68:5E:DD:55:7F:56",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::TrackpadRoute {
+                adapter,
+                trackpad,
+                route_state,
+                ..
+            } => {
+                assert_eq!(adapter, "6C:4C:BC:B5:44:FE");
+                assert_eq!(trackpad.to_string(), "00:81:2A:90:96:9A");
+                assert_eq!(route_state, PathBuf::from("/run/nexdesk-hid/selected"));
+            }
+            _ => panic!("expected trackpad-route command"),
         }
     }
 

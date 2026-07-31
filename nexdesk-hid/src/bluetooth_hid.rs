@@ -73,7 +73,10 @@ fn select_adapter_name<'a>(selector: &str, adapters: &'a [(String, Address)]) ->
         .map(|(name, _)| name.as_str())
 }
 
-async fn resolve_adapter_name(session: &bluer::Session, selector: &str) -> Result<String> {
+pub(crate) async fn resolve_adapter_name(
+    session: &bluer::Session,
+    selector: &str,
+) -> Result<String> {
     let mut adapters = Vec::new();
     for name in session
         .adapter_names()
