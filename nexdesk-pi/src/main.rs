@@ -3,6 +3,7 @@ mod bluetooth_hid;
 mod calibration;
 mod camera;
 mod embedded_models;
+mod event_log;
 mod gaze;
 mod hid;
 mod input;
@@ -1052,6 +1053,7 @@ fn track_with_focus(
             tracker.observe(observed, now)
         };
         if let Some(change) = change {
+            event_log::focus(&change.current);
             println!(
                 "focus previous={} current={}",
                 change.previous.as_deref().unwrap_or("none"),

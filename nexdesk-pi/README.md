@@ -192,4 +192,4 @@ Follow routing, transport, vision, and service-lifecycle events independently of
 ssh -t root@nexdesk-pi.lan 'tail -F /var/log/nexdesk-events.log'
 ```
 
-The log includes automatic focus changes, shortcut corrections, host connections, transient vision failures, startup attempts, and stop results with exit status. Repeated `start_attempt` entries after a non-successful `stopped` entry identify service restarts. The service rotates the file at 10 MiB and retains the previous file as `/var/log/nexdesk-events.log.1`; systemd's journal remains the authoritative timestamped system log.
+The concise log contains only `focus: left`, `focus: right`, `service: started`, and `service: stopped (<result>)` lines. Detailed keyboard routing, Bluetooth, camera, and vision diagnostics remain in `journalctl -u nexdesk-hid.service`. The service rotates the file at 10 MiB and retains the previous file as `/var/log/nexdesk-events.log.1`.

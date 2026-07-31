@@ -18,6 +18,7 @@ use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
 
 use crate::{
+    event_log,
     hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
     routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
@@ -396,6 +397,7 @@ async fn serve_routing_loop(
                         KeyRouting::None => {}
                         KeyRouting::Report(action) => dispatch(&mut peers, action),
                         KeyRouting::Force { label, actions } => {
+                            event_log::focus(&label);
                             for action in actions {
                                 dispatch(&mut peers, action);
                             }

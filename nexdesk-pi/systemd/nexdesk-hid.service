@@ -5,12 +5,10 @@ Requires=bluetooth.service
 
 [Service]
 Type=simple
-StandardOutput=append:/var/log/nexdesk-events.log
-StandardError=append:/var/log/nexdesk-events.log
 ExecStartPre=/bin/sh -c 'if [ -f /var/log/nexdesk-events.log ] && [ "$(wc -c </var/log/nexdesk-events.log)" -gt 10485760 ]; then mv -f /var/log/nexdesk-events.log /var/log/nexdesk-events.log.1; fi'
-ExecStartPre=/bin/sh -c 'printf "timestamp=%%s service event=start_attempt invocation=%%s\n" "$(date -Iseconds)" "$INVOCATION_ID"'
+ExecStartPre=/bin/sh -c 'printf "service: started\n" >>/var/log/nexdesk-events.log'
 ExecStart=/usr/local/bin/nexdesk-pi route --adapter 88:A2:9E:5E:6D:88 --width 1920 --height 1080 --inference-width 640 --sample-interval-ms 150 --dwell-ms 200 --cooldown-ms 100 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56
-ExecStopPost=/bin/sh -c 'printf "timestamp=%%s service event=stopped result=%%s exit_code=%%s exit_status=%%s invocation=%%s\n" "$(date -Iseconds)" "$SERVICE_RESULT" "$EXIT_CODE" "$EXIT_STATUS" "$INVOCATION_ID"'
+ExecStopPost=/bin/sh -c 'printf "service: stopped (%%s)\n" "$SERVICE_RESULT" >>/var/log/nexdesk-events.log'
 Restart=on-failure
 RestartSec=3
 
