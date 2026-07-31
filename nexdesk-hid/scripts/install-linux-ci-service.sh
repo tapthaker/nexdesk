@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-HOST=${NEXDESK_LINUX_HOST:-tapan-linux-ci}
+HOST=${NEXDESK_ROUTER_HOST:-${NEXDESK_LINUX_HOST:-nexdesk-pi}}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 CRATE_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 

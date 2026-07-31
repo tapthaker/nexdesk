@@ -5,7 +5,7 @@ Requires=bluetooth.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/nexdesk-hid route --adapter 6C:4C:BC:B5:44:FE --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56 --selected left
+ExecStart=/usr/local/bin/nexdesk-hid route --adapter 88:A2:9E:5E:6D:88 --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56 --selected left
 Restart=on-failure
 RestartSec=3
 

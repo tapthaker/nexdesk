@@ -13,11 +13,14 @@ Both outbound HID connections stay open, so switching does not wait for Bluetoot
 
 ## Active hardware
 
-- Router: `tapan-linux-ci`
-- Bluetooth adapter: TP-Link UB500 `6C:4C:BC:B5:44:FE`
+- Router: Raspberry Pi 5 `nexdesk-pi`
+- Keyboard identity: onboard Bluetooth `88:A2:9E:5E:6D:88`
+- Reserved trackpad identity: TP-Link UB500 `6C:4C:BC:B5:44:FE`
 - Input keyboard: SliceMK `CB:2C:0C:C4:DD:35`
 - Left host: Omarchy `E8:BF:B8:59:59:06`
 - Right host: MacBook Air `68:5E:DD:55:7F:56`
+
+The keyboard and trackpad use separate permanent Bluetooth addresses so changes to the experimental trackpad HID descriptor cannot invalidate the hosts' keyboard descriptor caches.
 
 ## Deploy
 
@@ -27,19 +30,19 @@ Install native build dependencies once:
 sudo apt-get install -y build-essential pkg-config rsync
 ```
 
-Build on `tapan-linux-ci`, install the checksum-verified binary, and install the service:
+Build on the router, install the checksum-verified binary, and install the service:
 
 ```bash
 cd nexdesk-hid
-scripts/deploy-linux-ci.sh
-scripts/install-linux-ci-service.sh
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/deploy-linux-ci.sh
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/install-linux-ci-service.sh
 ```
 
 The service starts with the left host selected:
 
 ```bash
-ssh tapan-linux-ci 'sudo systemctl status nexdesk-hid.service'
-ssh -t tapan-linux-ci 'sudo journalctl -fu nexdesk-hid.service'
+ssh nexdesk-pi 'sudo systemctl status nexdesk-hid.service'
+ssh -t nexdesk-pi 'sudo journalctl -fu nexdesk-hid.service'
 ```
 
 The service selects the Bluetooth adapter by permanent address, because Linux may change its `hciN` name after reboot.
@@ -62,7 +65,7 @@ Run the switch directly:
 
 ```bash
 sudo /usr/local/bin/nexdesk-hid route \
-  --adapter 6C:4C:BC:B5:44:FE \
+  --adapter 88:A2:9E:5E:6D:88 \
   --left-host E8:BF:B8:59:59:06 \
   --right-host 68:5E:DD:55:7F:56 \
   --selected left
