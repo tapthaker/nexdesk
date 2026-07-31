@@ -1,14 +1,14 @@
-# Nexdesk Pi
+# Nexdesk Vision Router
 
-`nexdesk-pi` is the Raspberry Pi component of the attention-aware Nexdesk hardware prototype. It will capture a USB webcam, estimate which calibrated display the user is attending to, and emit focus-change events for the input router.
+`nexdesk-pi` is the standalone Rust vision and Bluetooth HID router for the attention-aware Nexdesk prototype. The active deployment target is the always-on `tapan-linux-ci` host: an Insta360 Link 2C supplies video, local inference estimates the attended display, and a TP-Link UB500 receives the SliceMK and presents the virtual keyboard to both computers.
 
-This is a standalone Rust crate so its OpenCV system dependency does not affect the existing Nexdesk desktop binary or CI jobs.
+The Raspberry Pi deployment remains available as a legacy fallback. Keeping this as a standalone crate isolates its OpenCV dependency from the existing Nexdesk desktop binary.
 
 ## Approach
 
 The first version will use a pretrained face detector rather than train a new model:
 
-1. Capture 640×480 frames from a UVC webcam.
+1. Capture 1920×1080 frames from a UVC webcam.
 2. Detect a face and five landmarks with the YuNet ONNX model through OpenCV DNN.
 3. Refine eye and iris landmarks with the 478-point MediaPipe Face Landmarker.
 4. Derive normalized head-direction and iris-position features from those landmarks.
@@ -18,7 +18,25 @@ The first version will use a pretrained face detector rather than train a new mo
 
 The iris signal remains a calibrated coarse attention feature rather than claiming absolute screen-space gaze. Custom model training should follow measured failures of the pretrained detector and face landmarker.
 
-## Cross-build and deployment
+## Linux CI deployment
+
+Install the native build dependencies once on `tapan-linux-ci`:
+
+```bash
+sudo apt-get install -y build-essential clang libclang-dev libopencv-dev pkg-config curl rsync
+```
+
+Deploy by synchronizing the crate, building natively on the CI machine, and installing the checksum-verified executable:
+
+```bash
+cd nexdesk-pi
+scripts/deploy-linux-ci.sh
+scripts/install-linux-ci-service.sh
+```
+
+The service is installed but deliberately not started until the SliceMK and both output computers are paired and display calibration exists. The GTX 1070 CUDA runtime is available for accelerated inference; the initial native deployment can also run the current models at roughly 20 FPS on the host CPU.
+
+## Legacy Raspberry Pi cross-build and deployment
 
 The Pi is a deployment target, not a build host. Build an ARM64 glibc binary on the development machine and copy only that artifact to DietPi.
 
