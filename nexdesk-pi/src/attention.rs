@@ -16,6 +16,8 @@ const FEATURE_SCALE_FLOORS: [f32; HEAD_FEATURE_COUNT] = [
     0.03, // face_center_x
     0.03, // face_center_y
     0.02, // face_width
+    0.04, // gaze_horizontal
+    0.08, // gaze_vertical
 ];
 
 #[derive(Debug, Clone, PartialEq)]

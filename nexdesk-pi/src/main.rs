@@ -2,6 +2,8 @@ mod attention;
 mod bluetooth_hid;
 mod calibration;
 mod camera;
+mod embedded_models;
+mod gaze;
 mod hid;
 mod input;
 mod routing;
@@ -22,8 +24,9 @@ use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
 use color_eyre::eyre::{bail, eyre, Result};
+use gaze::AttentionMesh;
 use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
-use opencv::{core::Size, prelude::MatTraitConst};
+use opencv::{core::Size, imgcodecs, prelude::MatTraitConst};
 use routing::Destination;
 use vision::{primary_face, DetectorConfig, HeadFeatures, YuNetDetector};
 
@@ -94,6 +97,30 @@ enum Command {
         /// Path to the YuNet ONNX model.
         #[arg(long, default_value = DEFAULT_MODEL_PATH)]
         model: PathBuf,
+    },
+
+    /// Print refined iris positions from the embedded face-landmarker model.
+    Gaze {
+        #[command(flatten)]
+        camera: CameraArgs,
+
+        /// Number of frames to process before reporting a summary.
+        #[arg(long, default_value = "30")]
+        frames: NonZeroU32,
+
+        /// Maximum frame width passed to YuNet face detection.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+    },
+
+    /// Print refined iris positions from a still image.
+    GazeImage {
+        /// JPEG or PNG image to inspect.
+        image: PathBuf,
+
+        /// Maximum image width passed to YuNet face detection.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
     },
 
     /// Capture a labeled head-feature profile while looking at one display.
@@ -333,6 +360,15 @@ fn main() -> Result<()> {
             inference_width,
             model,
         } => detect(camera, frames, inference_width, model)?,
+        Command::Gaze {
+            camera,
+            frames,
+            inference_width,
+        } => gaze(camera, frames, inference_width)?,
+        Command::GazeImage {
+            image,
+            inference_width,
+        } => gaze_image(image, inference_width)?,
         Command::Calibrate {
             label,
             camera,
@@ -476,6 +512,33 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn load_detector(model: &std::path::Path, input_size: Size) -> Result<YuNetDetector> {
+    if model == std::path::Path::new(DEFAULT_MODEL_PATH) {
+        YuNetDetector::load_embedded(
+            embedded_models::YUNET,
+            input_size,
+            DetectorConfig::default(),
+        )
+    } else {
+        YuNetDetector::load(model, input_size, DetectorConfig::default())
+    }
+}
+
+fn attention_features(
+    frame: &opencv::core::Mat,
+    face: &vision::FaceDetection,
+    face_landmarker: &mut AttentionMesh,
+) -> Result<Option<HeadFeatures>> {
+    let gaze = face_landmarker.estimate(frame, face)?;
+    if gaze.presence < 0.9 {
+        return Ok(None);
+    }
+    Ok(Some(
+        HeadFeatures::from_detection(face, frame.size()?)?
+            .with_gaze(gaze.horizontal, gaze.vertical)?,
+    ))
+}
+
 fn detect(
     camera_args: CameraArgs,
     frames: NonZeroU32,
@@ -483,10 +546,9 @@ fn detect(
     model: PathBuf,
 ) -> Result<()> {
     let mut camera = Camera::open(camera_args.into())?;
-    let mut detector = YuNetDetector::load(
+    let mut detector = load_detector(
         &model,
         Size::new(camera_args.width as i32, camera_args.height as i32),
-        DetectorConfig::default(),
     )?;
     let started = Instant::now();
     let mut frames_with_faces = 0_u32;
@@ -542,6 +604,79 @@ fn detect(
     Ok(())
 }
 
+fn gaze(camera_args: CameraArgs, frames: NonZeroU32, inference_width: NonZeroU32) -> Result<()> {
+    let mut camera = Camera::open(camera_args.into())?;
+    let mut detector = load_detector(
+        std::path::Path::new(DEFAULT_MODEL_PATH),
+        Size::new(camera_args.width as i32, camera_args.height as i32),
+    )?;
+    let mut attention_mesh = AttentionMesh::load_embedded()?;
+    println!(
+        "gaze model=face-landmarker outputs={:?}",
+        attention_mesh.output_names()
+    );
+    let mut valid = 0_u32;
+    for frame_number in 1..=frames.get() {
+        let frame = camera.read()?;
+        let detections = detector.detect_resized(&frame, inference_width.get())?;
+        let Some(face) = primary_face(&detections) else {
+            println!("frame={frame_number} gaze=unknown reason=no-face");
+            continue;
+        };
+        match attention_mesh.estimate(&frame, face) {
+            Ok(gaze) => {
+                valid += 1;
+                println!(
+                    "frame={frame_number} gaze=detected presence={:.4} horizontal={:.4} vertical={:.4} left=({:.4},{:.4}) right=({:.4},{:.4})",
+                    gaze.presence,
+                    gaze.horizontal,
+                    gaze.vertical,
+                    gaze.left_horizontal,
+                    gaze.left_vertical,
+                    gaze.right_horizontal,
+                    gaze.right_vertical,
+                );
+            }
+            Err(error) => println!("frame={frame_number} gaze=unknown reason={error}"),
+        }
+    }
+    println!("summary frames={frames} gaze_frames={valid}");
+    Ok(())
+}
+
+fn gaze_image(image: PathBuf, inference_width: NonZeroU32) -> Result<()> {
+    if !image.is_file() {
+        bail!("gaze image not found: {}", image.display());
+    }
+    let image_path = image
+        .to_str()
+        .ok_or_else(|| eyre!("gaze image path is not valid UTF-8"))?;
+    let frame = imgcodecs::imread(image_path, imgcodecs::IMREAD_COLOR)?;
+    if frame.empty() {
+        bail!("failed to decode gaze image: {}", image.display());
+    }
+    let mut detector = load_detector(std::path::Path::new(DEFAULT_MODEL_PATH), frame.size()?)?;
+    let detections = detector.detect_resized(&frame, inference_width.get())?;
+    let face = primary_face(&detections)
+        .ok_or_else(|| eyre!("no face detected in gaze image: {}", image.display()))?;
+    let mut face_landmarker = AttentionMesh::load_embedded()?;
+    let gaze = face_landmarker.estimate(&frame, face)?;
+    println!(
+        "image={} resolution={}x{} presence={:.4} horizontal={:.4} vertical={:.4} left=({:.4},{:.4}) right=({:.4},{:.4})",
+        image.display(),
+        frame.cols(),
+        frame.rows(),
+        gaze.presence,
+        gaze.horizontal,
+        gaze.vertical,
+        gaze.left_horizontal,
+        gaze.left_vertical,
+        gaze.right_horizontal,
+        gaze.right_vertical,
+    );
+    Ok(())
+}
+
 fn calibrate(
     label: String,
     camera_args: CameraArgs,
@@ -553,11 +688,11 @@ fn calibrate(
 ) -> Result<()> {
     validate_label(&label)?;
     let mut camera = Camera::open(camera_args.into())?;
-    let mut detector = YuNetDetector::load(
+    let mut detector = load_detector(
         &model,
         Size::new(camera_args.width as i32, camera_args.height as i32),
-        DetectorConfig::default(),
     )?;
+    let mut face_landmarker = AttentionMesh::load_embedded()?;
 
     println!("Look steadily at display '{label}'. Collection starts in {settle_seconds} seconds.");
     io::stdout().flush()?;
@@ -569,8 +704,12 @@ fn calibrate(
     for attempt in 1..=maximum_attempts {
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, inference_width.get())?;
-        if let Some(face) = primary_face(&detections) {
-            samples.push(HeadFeatures::from_detection(face, frame.size()?)?);
+        if let Some(features) = primary_face(&detections)
+            .map(|face| attention_features(&frame, face, &mut face_landmarker))
+            .transpose()?
+            .flatten()
+        {
+            samples.push(features);
             if samples.len() % 10 == 0 || samples.len() == required_samples {
                 println!(
                     "calibration label={label} samples={}/{required_samples}",
@@ -698,11 +837,11 @@ fn track_with_focus(
         AttentionTracker::new(options.dwell, options.cooldown)
     };
     let mut camera = Camera::open(camera_args.into())?;
-    let mut detector = YuNetDetector::load(
+    let mut detector = load_detector(
         &options.model,
         Size::new(camera_args.width as i32, camera_args.height as i32),
-        DetectorConfig::default(),
     )?;
+    let mut face_landmarker = AttentionMesh::load_embedded()?;
     let started = Instant::now();
     let mut frame_number = 0_u32;
 
@@ -714,10 +853,10 @@ fn track_with_focus(
         frame_number += 1;
         let frame = camera.read()?;
         let detections = detector.detect_resized(&frame, options.inference_width.get())?;
-        let frame_size = frame.size()?;
         let classification = primary_face(&detections)
-            .map(|face| HeadFeatures::from_detection(face, frame_size))
+            .map(|face| attention_features(&frame, face, &mut face_landmarker))
             .transpose()?
+            .flatten()
             .and_then(|features| classifier.classify(features));
 
         let high_confidence = classification.as_ref().is_some_and(|classification| {
@@ -816,6 +955,38 @@ mod tests {
                 assert_eq!(model, PathBuf::from(DEFAULT_MODEL_PATH));
             }
             _ => panic!("expected detect command"),
+        }
+    }
+
+    #[test]
+    fn parses_gaze_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "gaze"]).unwrap();
+        match cli.command {
+            Command::Gaze {
+                camera,
+                frames,
+                inference_width,
+            } => {
+                assert_eq!(camera.width, 640);
+                assert_eq!(frames.get(), 30);
+                assert_eq!(inference_width.get(), 640);
+            }
+            _ => panic!("expected gaze command"),
+        }
+    }
+
+    #[test]
+    fn parses_gaze_image() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "gaze-image", "frame.jpg"]).unwrap();
+        match cli.command {
+            Command::GazeImage {
+                image,
+                inference_width,
+            } => {
+                assert_eq!(image, PathBuf::from("frame.jpg"));
+                assert_eq!(inference_width.get(), 640);
+            }
+            _ => panic!("expected gaze-image command"),
         }
     }
 

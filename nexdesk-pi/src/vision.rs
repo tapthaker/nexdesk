@@ -2,7 +2,7 @@ use std::path::Path;
 
 use color_eyre::eyre::{bail, Result, WrapErr};
 use opencv::{
-    core::{Mat, Point2f, Ptr, Rect2f, Size},
+    core::{Mat, Point2f, Ptr, Rect2f, Size, Vector},
     imgproc,
     objdetect::{FaceDetectorYN, FaceDetectorYNTrait},
     prelude::MatTraitConst,
@@ -10,7 +10,11 @@ use opencv::{
 use serde::{Deserialize, Serialize};
 
 pub const LANDMARK_COUNT: usize = 5;
-pub const HEAD_FEATURE_COUNT: usize = 8;
+pub const HEAD_FEATURE_COUNT: usize = 10;
+
+fn neutral_gaze() -> f32 {
+    0.5
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectorConfig {
@@ -91,6 +95,12 @@ pub struct HeadFeatures {
     pub face_center_x: f32,
     pub face_center_y: f32,
     pub face_width: f32,
+    /// Iris center along the visible eye width, averaged across both eyes.
+    #[serde(default = "neutral_gaze")]
+    pub gaze_horizontal: f32,
+    /// Iris center along the visible eye height, averaged across both eyes.
+    #[serde(default = "neutral_gaze")]
+    pub gaze_vertical: f32,
 }
 
 impl HeadFeatures {
@@ -104,6 +114,8 @@ impl HeadFeatures {
             self.face_center_x,
             self.face_center_y,
             self.face_width,
+            self.gaze_horizontal,
+            self.gaze_vertical,
         ]
     }
 
@@ -117,6 +129,8 @@ impl HeadFeatures {
             face_center_x: values[5],
             face_center_y: values[6],
             face_width: values[7],
+            gaze_horizontal: values[8],
+            gaze_vertical: values[9],
         }
     }
 
@@ -187,7 +201,18 @@ impl HeadFeatures {
             face_center_y: (face.bounding_box.y + face.bounding_box.height * 0.5)
                 / frame_size.height as f32,
             face_width: face.bounding_box.width / frame_size.width as f32,
+            gaze_horizontal: neutral_gaze(),
+            gaze_vertical: neutral_gaze(),
         })
+    }
+
+    pub fn with_gaze(mut self, horizontal: f32, vertical: f32) -> Result<Self> {
+        if !horizontal.is_finite() || !vertical.is_finite() {
+            bail!("gaze features must be finite");
+        }
+        self.gaze_horizontal = horizontal;
+        self.gaze_vertical = vertical;
+        Ok(self)
     }
 }
 
@@ -196,6 +221,27 @@ pub struct YuNetDetector {
 }
 
 impl YuNetDetector {
+    pub fn load_embedded(model: &[u8], input_size: Size, config: DetectorConfig) -> Result<Self> {
+        let config = config.validate()?;
+        if model.is_empty() {
+            bail!("embedded YuNet model is empty");
+        }
+        let model = Vector::from_slice(model);
+        let detector = FaceDetectorYN::create_1(
+            "onnx",
+            &model,
+            &Vector::new(),
+            input_size,
+            config.score_threshold,
+            config.nms_threshold,
+            config.top_k,
+            0,
+            0,
+        )
+        .wrap_err("failed to load embedded YuNet model")?;
+        Ok(Self { detector })
+    }
+
     pub fn load(model_path: &Path, input_size: Size, config: DetectorConfig) -> Result<Self> {
         let config = config.validate()?;
         if !model_path.is_file() {

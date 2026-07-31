@@ -10,12 +10,13 @@ The first version will use a pretrained face detector rather than train a new mo
 
 1. Capture 640×480 frames from a UVC webcam.
 2. Detect a face and five landmarks with the YuNet ONNX model through OpenCV DNN.
-3. Derive normalized head-direction features from the eye, nose, and mouth landmarks.
-4. Calibrate feature distributions while the user looks at each display.
-5. Classify coarse attention zones and apply dwell, hysteresis, and cooldown rules.
-6. Emit focus events without moving the pointer.
+3. Refine eye and iris landmarks with the 478-point MediaPipe Face Landmarker.
+4. Derive normalized head-direction and iris-position features from those landmarks.
+5. Calibrate feature distributions while the user looks at each display.
+6. Classify coarse attention zones and apply dwell, hysteresis, and cooldown rules.
+7. Emit focus events without moving the pointer.
 
-Exact gaze estimation is intentionally out of scope for the first prototype. If calibrated landmarks are insufficient, the next experiment will use a pretrained head-pose model such as 6DRepNet. Custom model training should only follow measured failures of those approaches.
+The iris signal remains a calibrated coarse attention feature rather than claiming absolute screen-space gaze. Custom model training should follow measured failures of the pretrained detector and face landmarker.
 
 ## Cross-build and deployment
 
@@ -29,7 +30,7 @@ sudo pacman -S --needed \
   aarch64-linux-gnu-glibc
 ```
 
-Download the checksum-pinned YuNet model:
+Download the checksum-pinned YuNet and face-landmarker models before building:
 
 ```bash
 cd nexdesk-pi
@@ -42,7 +43,7 @@ The cross-build script installs an isolated Rust toolchain under the user cache 
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/cross-build.sh
 ```
 
-Deploy the resulting binary and model:
+Deploy the resulting self-contained binary:
 
 ```bash
 NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/deploy.sh
@@ -108,12 +109,12 @@ Calibrate each display from the normal seated position. After the three-second s
 
 ```bash
 ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate left \
-  --width 1280 --height 720
+  --width 1920 --height 1080
 ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate right \
-  --width 1280 --height 720
+  --width 1920 --height 1080
 ```
 
-Each command collects 60 valid face samples and creates or replaces that display's profile in `/var/lib/nexdesk/calibration.json`. Labels may be any stable display names up to 64 bytes. The file contains the sample mean and standard deviation for all normalized head features and is installed atomically.
+Each command collects 60 valid face-and-iris samples and creates or replaces that display's profile in `/var/lib/nexdesk/calibration.json`. Labels may be any stable display names up to 64 bytes. The file contains the sample mean and standard deviation for normalized head pose and iris position and is installed atomically. Use the same capture resolution for calibration and routing.
 
 ## Keyboard input diagnostics
 
@@ -162,7 +163,7 @@ Run calibrated classification continuously:
 
 ```bash
 ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi track \
-  --width 1280 --height 720
+  --width 1920 --height 1080
 ```
 
 The tracker emits a `focus` line after attention remains on a display for 300 ms and enforces a 500 ms cooldown between changes. Distant poses and classifications without a clear advantage over the next-nearest display are treated as unknown and reset the pending dwell period. Use `--verbose` to inspect every classification, normalized distance, and margin; use `--frames N` for bounded diagnostics.
@@ -171,7 +172,7 @@ Run the complete attention-directed keyboard router with both paired host addres
 
 ```bash
 /usr/local/bin/nexdesk-pi route \
-  --width 1280 --height 720 \
+  --width 1920 --height 1080 \
   --inference-width 640 \
   --sample-interval-ms 100 \
   --dwell-ms 200 --fast-dwell-ms 100 --cooldown-ms 300 \
@@ -181,4 +182,4 @@ Run the complete attention-directed keyboard router with both paired host addres
 
 The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. Press Command/Super+`[` to force `left` or Command/Super+`]` to force `right`; the bracket event is consumed and automatic changes are ignored for two seconds. These events are also correction markers for future labeled gaze capture.
 
-The persistent service uses the same 640-pixel inference resolution as calibration and samples at 10 Hz. High-confidence classifications (distance at most 2.0 and margin at least 2.0) use a 100 ms fast dwell for a typical 100–200 ms switch; other accepted classifications retain the 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while the two-speed dwell avoids making borderline classifications equally aggressive.
+The persistent service captures at 1920×1080 for usable iris detail, uses 640-pixel face detection, and samples at 10 Hz. High-confidence classifications (distance at most 2.0 and margin at least 2.0) use a 100 ms fast dwell for a typical 100–200 ms switch; other accepted classifications retain the 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while the two-speed dwell avoids making borderline classifications equally aggressive.

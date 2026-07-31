@@ -27,6 +27,14 @@ require_command curl
 require_command rsync
 require_command ssh
 
+(
+    cd "$CRATE_DIR/models"
+    sha256sum --check SHA256SUMS
+) || {
+    echo "Vision models are missing or invalid. Run $SCRIPT_DIR/download-models.sh." >&2
+    exit 1
+}
+
 mkdir -p "$CACHE_ROOT" "$CARGO_HOME" "$RUSTUP_HOME" "$SYSROOT/usr/include"
 
 if [[ ! -x $CARGO_HOME/bin/rustup ]]; then
