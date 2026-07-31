@@ -504,11 +504,16 @@ async fn maintain_outbound_host(
     remote_address: Address,
     next_connection_id: Arc<AtomicU64>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
-    source_rx: watch::Receiver<Option<PhysicalSender>>,
+    mut source_rx: watch::Receiver<Option<PhysicalSender>>,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = remote_address.to_string();
     loop {
+        while source_rx.borrow().is_none() {
+            if source_rx.changed().await.is_err() {
+                return;
+            }
+        }
         let connection = {
             let _guard = connection_gate.lock().await;
             connect_hid_peer(local_address, remote_address, None).await
