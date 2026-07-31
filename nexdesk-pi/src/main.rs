@@ -1,12 +1,14 @@
 mod attention;
+mod bluetooth_hid;
 mod calibration;
 mod camera;
+mod hid;
 mod input;
 mod vision;
 
 use std::{
     io::{self, Write},
-    num::NonZeroU32,
+    num::{NonZeroU32, NonZeroU64},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
@@ -119,6 +121,21 @@ enum Command {
         output: PathBuf,
     },
 
+    /// Present the Pi as a Bluetooth Classic HID keyboard.
+    HidServer {
+        /// BlueZ adapter name.
+        #[arg(long, default_value = "hci0")]
+        adapter: String,
+
+        /// Bluetooth name advertised to host computers.
+        #[arg(long, default_value = "Nexdesk Keyboard")]
+        alias: String,
+
+        /// Enable pairing and discovery for this many seconds.
+        #[arg(long)]
+        pairing_seconds: Option<NonZeroU64>,
+    },
+
     /// Print keyboard events without taking exclusive control of the device.
     InputMonitor {
         /// Input event device path; omit to discover the device by name.
@@ -132,6 +149,10 @@ enum Command {
         /// Stop after this many key press, release, or repeat events.
         #[arg(long)]
         events: Option<NonZeroU32>,
+
+        /// Also print the encoded Bluetooth HID packet after each state change.
+        #[arg(long)]
+        hid_reports: bool,
     },
 
     /// Classify attention continuously using calibrated display profiles.
@@ -212,14 +233,25 @@ fn main() -> Result<()> {
             model,
             output,
         )?,
+        Command::HidServer {
+            adapter,
+            alias,
+            pairing_seconds,
+        } => bluetooth_hid::serve(bluetooth_hid::ServerOptions {
+            adapter,
+            alias,
+            pairing_window: pairing_seconds.map(|seconds| Duration::from_secs(seconds.get())),
+        })?,
         Command::InputMonitor {
             device,
             name,
             events,
+            hid_reports,
         } => input::monitor(MonitorOptions {
             device,
             name,
             events,
+            hid_reports,
         })?,
         Command::Track {
             camera,
@@ -522,6 +554,23 @@ mod tests {
     }
 
     #[test]
+    fn parses_hid_server_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "hid-server"]).unwrap();
+        match cli.command {
+            Command::HidServer {
+                adapter,
+                alias,
+                pairing_seconds,
+            } => {
+                assert_eq!(adapter, "hci0");
+                assert_eq!(alias, "Nexdesk Keyboard");
+                assert_eq!(pairing_seconds, None);
+            }
+            _ => panic!("expected hid-server command"),
+        }
+    }
+
+    #[test]
     fn parses_input_monitor_defaults() {
         let cli = Cli::try_parse_from(["nexdesk-pi", "input-monitor"]).unwrap();
         match cli.command {
@@ -529,10 +578,12 @@ mod tests {
                 device,
                 name,
                 events,
+                hid_reports,
             } => {
                 assert_eq!(device, None);
                 assert_eq!(name, DEFAULT_KEYBOARD_NAME);
                 assert_eq!(events, None);
+                assert!(!hid_reports);
             }
             _ => panic!("expected input-monitor command"),
         }
@@ -549,6 +600,7 @@ mod tests {
             "Other keyboard",
             "--events",
             "4",
+            "--hid-reports",
         ])
         .unwrap();
         match cli.command {
@@ -556,10 +608,12 @@ mod tests {
                 device,
                 name,
                 events,
+                hid_reports,
             } => {
                 assert_eq!(device, Some(PathBuf::from("/dev/input/event7")));
                 assert_eq!(name, "Other keyboard");
                 assert_eq!(events.map(NonZeroU32::get), Some(4));
+                assert!(hid_reports);
             }
             _ => panic!("expected input-monitor command"),
         }
@@ -601,5 +655,12 @@ mod tests {
     #[test]
     fn rejects_zero_input_events() {
         assert!(Cli::try_parse_from(["nexdesk-pi", "input-monitor", "--events", "0"]).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_pairing_window() {
+        assert!(
+            Cli::try_parse_from(["nexdesk-pi", "hid-server", "--pairing-seconds", "0"]).is_err()
+        );
     }
 }

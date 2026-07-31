@@ -1,0 +1,299 @@
+use std::{process::Command, time::Duration};
+
+use bluer::{
+    agent::Agent,
+    l2cap::{SeqPacket, SeqPacketListener, SocketAddr},
+    rfcomm::{Profile, Role},
+    AddressType, Uuid,
+};
+use color_eyre::eyre::{bail, Result, WrapErr};
+
+use crate::hid::{KeyboardState, KEYBOARD_REPORT_DESCRIPTOR};
+
+// BlueZ's input plugin already owns the standard HID profile UUID because it
+// receives the physical keyboard. A private registration UUID lets the same
+// daemon publish our manual SDP record, whose service class remains standard HID.
+const PROFILE_REGISTRATION_UUID: Uuid = Uuid::from_u128(0x4e65_7864_6573_6b2d_4849_442d_5052_4f46);
+const HID_CONTROL_PSM: u16 = 0x0011;
+const HID_INTERRUPT_PSM: u16 = 0x0013;
+const KEYBOARD_DEVICE_CLASS: &str = "0x002540";
+
+pub struct ServerOptions {
+    pub adapter: String,
+    pub alias: String,
+    pub pairing_window: Option<Duration>,
+}
+
+pub fn serve(options: ServerOptions) -> Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .wrap_err("failed to create Bluetooth runtime")?
+        .block_on(serve_async(options))
+}
+
+async fn serve_async(options: ServerOptions) -> Result<()> {
+    let session = bluer::Session::new()
+        .await
+        .wrap_err("failed to connect to BlueZ")?;
+    let adapter = session
+        .adapter(&options.adapter)
+        .wrap_err_with(|| format!("Bluetooth adapter {:?} is unavailable", options.adapter))?;
+    adapter
+        .set_powered(true)
+        .await
+        .wrap_err("failed to power Bluetooth adapter")?;
+    adapter
+        .set_alias(options.alias.clone())
+        .await
+        .wrap_err("failed to set Bluetooth alias")?;
+
+    let _agent = session
+        .register_agent(Agent {
+            request_default: true,
+            ..Default::default()
+        })
+        .await
+        .wrap_err("failed to register the Bluetooth pairing agent")?;
+    let _profile = session
+        .register_profile(Profile {
+            uuid: PROFILE_REGISTRATION_UUID,
+            name: Some(options.alias.clone()),
+            role: Some(Role::Server),
+            require_authentication: Some(true),
+            require_authorization: Some(false),
+            auto_connect: Some(true),
+            service_record: Some(service_record(&options.alias)),
+            ..Default::default()
+        })
+        .await
+        .wrap_err("failed to register the Bluetooth HID profile")?;
+
+    let address = adapter
+        .address()
+        .await
+        .wrap_err("failed to read Bluetooth adapter address")?;
+    let control = SeqPacketListener::bind(SocketAddr::new(
+        address,
+        AddressType::BrEdr,
+        HID_CONTROL_PSM,
+    ))
+    .await
+    .wrap_err("failed to listen on the HID control channel")?;
+    let interrupt = SeqPacketListener::bind(SocketAddr::new(
+        address,
+        AddressType::BrEdr,
+        HID_INTERRUPT_PSM,
+    ))
+    .await
+    .wrap_err("failed to listen on the HID interrupt channel")?;
+
+    adapter
+        .set_pairable_timeout(0)
+        .await
+        .wrap_err("failed to configure the pairable timeout")?;
+    adapter
+        .set_discoverable_timeout(0)
+        .await
+        .wrap_err("failed to configure the discoverable timeout")?;
+    if let Some(window) = options.pairing_window {
+        adapter
+            .set_pairable(true)
+            .await
+            .wrap_err("failed to enable Bluetooth pairing")?;
+        adapter
+            .set_discoverable(true)
+            .await
+            .wrap_err("failed to make the HID keyboard discoverable")?;
+        println!(
+            "bluetooth-hid adapter={} address={} alias={:?} pairing_seconds={}",
+            options.adapter,
+            address,
+            options.alias,
+            window.as_secs()
+        );
+        let pairing_adapter = adapter.clone();
+        let pairing_adapter_name = options.adapter.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(window).await;
+            let _ = pairing_adapter.set_discoverable(false).await;
+            let _ = pairing_adapter.set_pairable(false).await;
+            let _ = set_device_class(&pairing_adapter_name);
+            println!("bluetooth-hid pairing_window=closed");
+        });
+    } else {
+        adapter
+            .set_discoverable(false)
+            .await
+            .wrap_err("failed to disable Bluetooth discovery")?;
+        adapter
+            .set_pairable(false)
+            .await
+            .wrap_err("failed to disable Bluetooth pairing")?;
+        println!(
+            "bluetooth-hid adapter={} address={} alias={:?} pairing=disabled",
+            options.adapter, address, options.alias
+        );
+    }
+    // Profile and adapter property changes make BlueZ recalculate the class.
+    set_device_class(&options.adapter)?;
+    println!(
+        "bluetooth-hid listening control_psm=0x{HID_CONTROL_PSM:04x} interrupt_psm=0x{HID_INTERRUPT_PSM:04x}"
+    );
+
+    loop {
+        tokio::select! {
+            result = control.accept() => {
+                let (socket, peer) = result.wrap_err("failed to accept an HID control connection")?;
+                println!("bluetooth-hid peer={} channel=control state=connected", peer.addr);
+                tokio::spawn(handle_control(socket, peer.addr.to_string()));
+            }
+            result = interrupt.accept() => {
+                let (socket, peer) = result.wrap_err("failed to accept an HID interrupt connection")?;
+                println!("bluetooth-hid peer={} channel=interrupt state=connected", peer.addr);
+                tokio::spawn(handle_interrupt(socket, peer.addr.to_string()));
+            }
+            result = tokio::signal::ctrl_c() => {
+                result.wrap_err("failed to listen for the shutdown signal")?;
+                println!("bluetooth-hid shutdown=signal");
+                break;
+            }
+        }
+    }
+
+    adapter.set_discoverable(false).await.ok();
+    adapter.set_pairable(false).await.ok();
+    Ok(())
+}
+
+async fn handle_control(socket: SeqPacket, peer: String) {
+    let mut buffer = [0_u8; 64];
+    loop {
+        match socket.recv(&mut buffer).await {
+            Ok(0) => break,
+            Ok(length) => {
+                let packet = &buffer[..length];
+                println!("bluetooth-hid peer={peer} channel=control received={packet:02x?}");
+                if matches!(packet.first(), Some(0x70 | 0x71)) {
+                    let _ = socket.send(&[0x00]).await;
+                }
+            }
+            Err(error) => {
+                eprintln!("bluetooth-hid peer={peer} channel=control error={error}");
+                break;
+            }
+        }
+    }
+    println!("bluetooth-hid peer={peer} channel=control state=disconnected");
+}
+
+async fn handle_interrupt(socket: SeqPacket, peer: String) {
+    let release_report = KeyboardState::default().release_all().interrupt_packet();
+    if let Err(error) = socket.send(&release_report).await {
+        eprintln!("bluetooth-hid peer={peer} channel=interrupt initialization_error={error}");
+        return;
+    }
+
+    let mut buffer = [0_u8; 64];
+    loop {
+        match socket.recv(&mut buffer).await {
+            Ok(0) => break,
+            Ok(length) => {
+                let packet = &buffer[..length];
+                if packet.len() >= 3 && packet[0] == 0xa2 && packet[1] == 1 {
+                    println!("bluetooth-hid peer={peer} leds=0x{:02x}", packet[2]);
+                } else {
+                    println!("bluetooth-hid peer={peer} channel=interrupt received={packet:02x?}");
+                }
+            }
+            Err(error) => {
+                eprintln!("bluetooth-hid peer={peer} channel=interrupt error={error}");
+                break;
+            }
+        }
+    }
+    println!("bluetooth-hid peer={peer} channel=interrupt state=disconnected");
+}
+
+fn set_device_class(adapter: &str) -> Result<()> {
+    let status = Command::new("hciconfig")
+        .args([adapter, "class", KEYBOARD_DEVICE_CLASS])
+        .status()
+        .wrap_err("failed to run hciconfig; install the BlueZ utilities")?;
+    if !status.success() {
+        bail!("hciconfig failed to set {adapter} device class to {KEYBOARD_DEVICE_CLASS}");
+    }
+    Ok(())
+}
+
+fn service_record(product: &str) -> String {
+    let product = xml_escape(product);
+    let descriptor = KEYBOARD_REPORT_DESCRIPTOR
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<String>();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" ?>
+<record>
+  <attribute id="0x0001"><sequence><uuid value="0x1124" /></sequence></attribute>
+  <attribute id="0x0004"><sequence>
+    <sequence><uuid value="0x0100" /><uint16 value="0x0011" /></sequence>
+    <sequence><uuid value="0x0011" /></sequence>
+  </sequence></attribute>
+  <attribute id="0x0005"><sequence><uuid value="0x1002" /></sequence></attribute>
+  <attribute id="0x0006"><sequence><uint16 value="0x656E" /><uint16 value="0x006A" /><uint16 value="0x0100" /></sequence></attribute>
+  <attribute id="0x0009"><sequence><sequence><uuid value="0x1124" /><uint16 value="0x0100" /></sequence></sequence></attribute>
+  <attribute id="0x000D"><sequence><sequence>
+    <sequence><uuid value="0x0100" /><uint16 value="0x0013" /></sequence>
+    <sequence><uuid value="0x0011" /></sequence>
+  </sequence></sequence></attribute>
+  <attribute id="0x0100"><text value="{product}" /></attribute>
+  <attribute id="0x0101"><text value="Attention-aware Bluetooth keyboard" /></attribute>
+  <attribute id="0x0102"><text value="Nexdesk" /></attribute>
+  <attribute id="0x0200"><uint16 value="0x0100" /></attribute>
+  <attribute id="0x0201"><uint16 value="0x0111" /></attribute>
+  <attribute id="0x0202"><uint8 value="0x40" /></attribute>
+  <attribute id="0x0203"><uint8 value="0x00" /></attribute>
+  <attribute id="0x0204"><boolean value="true" /></attribute>
+  <attribute id="0x0205"><boolean value="true" /></attribute>
+  <attribute id="0x0206"><sequence><sequence><uint8 value="0x22" /><text encoding="hex" value="{descriptor}" /></sequence></sequence></attribute>
+  <attribute id="0x0207"><sequence><sequence><uint16 value="0x0409" /><uint16 value="0x0100" /></sequence></sequence></attribute>
+  <attribute id="0x020B"><uint16 value="0x0100" /></attribute>
+  <attribute id="0x020C"><uint16 value="0x0C80" /></attribute>
+  <attribute id="0x020D"><boolean value="true" /></attribute>
+  <attribute id="0x020E"><boolean value="true" /></attribute>
+  <attribute id="0x020F"><uint16 value="0x0640" /></attribute>
+  <attribute id="0x0210"><uint16 value="0x0320" /></attribute>
+</record>"#
+    )
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_record_contains_hid_channels_and_descriptor() {
+        let record = service_record("Nexdesk Keyboard");
+        assert!(record.contains("0x0011"));
+        assert!(record.contains("0x0013"));
+        assert!(record.contains("05010906A1018501"));
+        assert!(record.contains("Nexdesk Keyboard"));
+    }
+
+    #[test]
+    fn service_record_escapes_product_name() {
+        let record = service_record("A&B <Keyboard>");
+        assert!(record.contains("A&amp;B &lt;Keyboard&gt;"));
+        assert!(!record.contains("A&B <Keyboard>"));
+    }
+}

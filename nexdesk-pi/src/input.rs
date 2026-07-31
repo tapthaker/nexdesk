@@ -7,12 +7,15 @@ use std::{
 use color_eyre::eyre::{bail, Result, WrapErr};
 use evdev::{Device, InputEventKind};
 
+use crate::hid::KeyboardState;
+
 pub const DEFAULT_KEYBOARD_NAME: &str = "SliceMK ErgoDox Keyboard";
 
 pub struct MonitorOptions {
     pub device: Option<PathBuf>,
     pub name: String,
     pub events: Option<NonZeroU32>,
+    pub hid_reports: bool,
 }
 
 pub fn monitor(options: MonitorOptions) -> Result<()> {
@@ -25,6 +28,7 @@ pub fn monitor(options: MonitorOptions) -> Result<()> {
     io::stdout().flush()?;
 
     let mut event_count = 0_u32;
+    let mut keyboard_state = KeyboardState::default();
     while options
         .events
         .is_none_or(|maximum| event_count < maximum.get())
@@ -43,6 +47,11 @@ pub fn monitor(options: MonitorOptions) -> Result<()> {
                 key_action(event.value()),
                 event.value()
             );
+            if options.hid_reports {
+                if let Some(report) = keyboard_state.apply_linux_key(event.code(), event.value()) {
+                    println!("hid report={:02x?}", report.interrupt_packet());
+                }
+            }
             io::stdout().flush()?;
             event_count += 1;
             if options

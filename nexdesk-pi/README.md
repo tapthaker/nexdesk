@@ -123,7 +123,27 @@ The SliceMK must be paired, connected, and exposed by BlueZ through the `uhid` k
 ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi input-monitor
 ```
 
-The command discovers the exact input name `SliceMK ErgoDox Keyboard`, prints key press, release, and repeat events, and deliberately does not grab the device. Use `--events N` for a bounded diagnostic or `--device /dev/input/eventN` to select a path explicitly. Event numbers are not stable across connections, so automatic name discovery is preferred.
+The command discovers the exact input name `SliceMK ErgoDox Keyboard`, prints key press, release, and repeat events, and deliberately does not grab the device. Use `--hid-reports` to also inspect each encoded Bluetooth HID packet, `--events N` for a bounded diagnostic, or `--device /dev/input/eventN` to select a path explicitly. Event numbers are not stable across connections, so automatic name discovery is preferred.
+
+## Bluetooth HID output
+
+Present the Pi as a Bluetooth Classic keyboard using BlueZ and the controller's HID control and interrupt channels. Install the service after deploying the binary:
+
+```bash
+NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/install-hid-service.sh
+```
+
+BlueZ's Classic `input` plugin normally owns the standard HID PSMs. The installer disables only that plugin; the separate BLE HOG profile remains enabled to receive the SliceMK. Restarting BlueZ disconnects the physical keyboard, so it may need one Wi-Fi-off reconnect after installation.
+
+The persistent service starts with discovery and new pairing disabled. Open an explicit three-minute pairing window when adding a computer:
+
+```bash
+NEXDESK_PI_HOST=root@nexdesk-pi.lan scripts/open-hid-pairing.sh
+```
+
+Nearby computers can then discover `Nexdesk Keyboard`. Override the window with `NEXDESK_HID_PAIRING_SECONDS`. The server registers a standard keyboard SDP record and keeps each host's L2CAP channels separate so routing can target one computer without broadcasting to the other. It remains active after discovery closes.
+
+The server automatically configures Bluetooth device class `0x002540` and therefore runs as root. Its built-in `NoInputNoOutput` BlueZ agent accepts local Just Works pairing requests only while BlueZ considers the adapter pairable. The HID server currently presents the transport and sends an initial all-keys-released report; attention-directed event forwarding is the next integration step.
 
 ## Attention tracking
 
@@ -136,4 +156,4 @@ ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi track \
 
 The tracker emits a `focus` line after attention remains on a display for 300 ms and enforces a 500 ms cooldown between changes. Distant poses and classifications without a clear advantage over the next-nearest display are treated as unknown and reset the pending dwell period. Use `--verbose` to inspect every classification, normalized distance, and margin; use `--frames N` for bounded diagnostics.
 
-Exclusive input capture and Bluetooth output will be added as separate, tested changes.
+Exclusive input capture and attention-directed HID report forwarding will be added as separate, tested changes.
