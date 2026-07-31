@@ -183,3 +183,13 @@ Run the complete attention-directed keyboard router with both paired host addres
 The router starts with no selected host and suppresses keyboard output until the first stabilized attention label. Both hosts remain connected. Each later focus change applies the safe release/clear/initialize handoff described above without restarting the Bluetooth transport. Press Command/Super+`[` to force `left` or Command/Super+`]` to force `right`; the bracket event is consumed and automatic changes are ignored for two seconds. These events are also correction markers for future labeled gaze capture.
 
 The persistent service captures at 1920×1080 for usable iris detail, uses 640-pixel face detection, and samples at about 6.7 Hz. Its 100 ms cooldown permits quick corrections while still suppressing immediate reversals. High-confidence classifications (distance at most 2.0 and margin at least 2.0) use a 100 ms fast dwell for a typical 100–200 ms switch; other accepted classifications retain the 200 ms dwell. Matching calibration and routing resolution preserves landmark accuracy while the two-speed dwell avoids making borderline classifications equally aggressive.
+
+## Persistent event log
+
+Follow routing, transport, vision, and service-lifecycle events independently of the systemd journal:
+
+```bash
+ssh -t root@nexdesk-pi.lan 'tail -F /var/log/nexdesk-events.log'
+```
+
+The log includes automatic focus changes, shortcut corrections, host connections, transient vision failures, startup attempts, and stop results with exit status. Repeated `start_attempt` entries after a non-successful `stopped` entry identify service restarts. The service rotates the file at 10 MiB and retains the previous file as `/var/log/nexdesk-events.log.1`; systemd's journal remains the authoritative timestamped system log.
