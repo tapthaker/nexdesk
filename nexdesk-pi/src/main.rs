@@ -2,6 +2,8 @@ mod attention;
 mod bluetooth_hid;
 mod calibration;
 mod camera;
+#[cfg(target_arch = "x86_64")]
+mod cuda_runtime;
 mod embedded_models;
 mod event_log;
 mod gaze;

@@ -10,13 +10,13 @@ use opencv::{
 };
 
 #[cfg(target_arch = "x86_64")]
-use ort::{ep, session::Session, value::Tensor};
+use ort::{session::Session, value::Tensor};
 
+#[cfg(target_arch = "x86_64")]
+use crate::cuda_runtime;
 use crate::{embedded_models, vision::FaceDetection};
 
 const INPUT_SIZE: i32 = 256;
-#[cfg(target_arch = "x86_64")]
-const DEFAULT_ONNX_RUNTIME_PATH: &str = "/opt/onnxruntime-gpu/lib/libonnxruntime.so";
 const LANDMARK_DIMS: usize = 3;
 const LANDMARK_COUNT: usize = 478;
 const LEFT_IRIS_CENTER: usize = 468;
@@ -95,15 +95,7 @@ impl AttentionMesh {
 
     #[cfg(target_arch = "x86_64")]
     fn load_cuda() -> Result<Self> {
-        let runtime_path = std::env::var("NEXDESK_ONNXRUNTIME_PATH")
-            .unwrap_or_else(|_| DEFAULT_ONNX_RUNTIME_PATH.to_owned());
-        ort::init_from(&runtime_path)
-            .wrap_err_with(|| format!("failed to load ONNX Runtime from {runtime_path}"))?
-            .commit();
-        let session = Session::builder()?
-            .with_execution_providers([ep::CUDA::default().build().error_on_failure()])
-            .map_err(|error| color_eyre::eyre::eyre!(error.to_string()))?
-            .commit_from_memory(embedded_models::FACE_LANDMARKER)
+        let session = cuda_runtime::session(embedded_models::FACE_LANDMARKER)
             .wrap_err("failed to load the embedded face landmarker with CUDA")?;
         Ok(Self {
             backend: AttentionBackend::Cuda {

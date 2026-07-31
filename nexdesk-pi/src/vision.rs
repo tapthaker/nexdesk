@@ -1,14 +1,26 @@
+#[cfg(target_arch = "x86_64")]
+use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use color_eyre::eyre::{bail, Result, WrapErr};
+#[cfg(target_arch = "x86_64")]
+use opencv::{
+    core::{self, Rect, Scalar, BORDER_CONSTANT},
+    dnn,
+    prelude::MatTraitConstManual,
+};
 use opencv::{
     core::{Mat, Point2f, Ptr, Rect2f, Size, Vector},
     imgproc,
     objdetect::{FaceDetectorYN, FaceDetectorYNTrait},
     prelude::MatTraitConst,
 };
+#[cfg(target_arch = "x86_64")]
+use ort::{session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "x86_64")]
+use crate::cuda_runtime;
 pub const LANDMARK_COUNT: usize = 5;
 pub const HEAD_FEATURE_COUNT: usize = 10;
 
@@ -216,8 +228,19 @@ impl HeadFeatures {
     }
 }
 
+enum YuNetBackend {
+    OpenCv(Ptr<FaceDetectorYN>),
+    // See the equivalent face-landmarker note: retain the dynamically loaded
+    // CUDA session for the lifetime of the process to avoid provider teardown crashes.
+    #[cfg(target_arch = "x86_64")]
+    Cuda {
+        session: ManuallyDrop<Session>,
+        config: DetectorConfig,
+    },
+}
+
 pub struct YuNetDetector {
-    detector: Ptr<FaceDetectorYN>,
+    backend: YuNetBackend,
 }
 
 impl YuNetDetector {
@@ -226,6 +249,36 @@ impl YuNetDetector {
         if model.is_empty() {
             bail!("embedded YuNet model is empty");
         }
+        let requested = std::env::var("NEXDESK_DETECTOR_BACKEND")
+            .unwrap_or_else(|_| "auto".to_owned())
+            .to_ascii_lowercase();
+        if !matches!(requested.as_str(), "auto" | "cuda" | "opencv") {
+            bail!("NEXDESK_DETECTOR_BACKEND must be auto, cuda, or opencv");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if requested != "opencv" {
+            match cuda_runtime::session(model) {
+                Ok(session) => {
+                    println!("face-detector backend=cuda");
+                    return Ok(Self {
+                        backend: YuNetBackend::Cuda {
+                            session: ManuallyDrop::new(session),
+                            config,
+                        },
+                    });
+                }
+                Err(error) if requested == "auto" => {
+                    eprintln!("face-detector backend=cuda state=unavailable error={error:#}");
+                }
+                Err(error) => return Err(error.wrap_err("failed to load YuNet with CUDA")),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if requested == "cuda" {
+            bail!("CUDA face detection is available only on x86_64 builds");
+        }
+
         let model = Vector::from_slice(model);
         let detector = FaceDetectorYN::create_1(
             "onnx",
@@ -239,7 +292,10 @@ impl YuNetDetector {
             0,
         )
         .wrap_err("failed to load embedded YuNet model")?;
-        Ok(Self { detector })
+        println!("face-detector backend=opencv");
+        Ok(Self {
+            backend: YuNetBackend::OpenCv(detector),
+        })
     }
 
     pub fn load(model_path: &Path, input_size: Size, config: DetectorConfig) -> Result<Self> {
@@ -261,17 +317,26 @@ impl YuNetDetector {
             0,
         )
         .wrap_err_with(|| format!("failed to load YuNet model: {model_path}"))?;
-        Ok(Self { detector })
+        println!("face-detector backend=opencv source=custom-model");
+        Ok(Self {
+            backend: YuNetBackend::OpenCv(detector),
+        })
     }
 
     pub fn detect(&mut self, frame: &Mat) -> Result<Vec<FaceDetection>> {
         if frame.empty() {
             bail!("cannot detect faces in an empty frame");
         }
-        self.detector.set_input_size(frame.size()?)?;
-        let mut faces = Mat::default();
-        self.detector.detect(frame, &mut faces)?;
-        parse_faces(&faces)
+        match &mut self.backend {
+            YuNetBackend::OpenCv(detector) => {
+                detector.set_input_size(frame.size()?)?;
+                let mut faces = Mat::default();
+                detector.detect(frame, &mut faces)?;
+                parse_faces(&faces)
+            }
+            #[cfg(target_arch = "x86_64")]
+            YuNetBackend::Cuda { session, config } => cuda_detect(session, *config, frame),
+        }
     }
 
     pub fn detect_resized(
@@ -306,6 +371,143 @@ impl YuNetDetector {
             detection.scale_coordinates(source_scale);
         }
         Ok(detections)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn cuda_detect(
+    session: &mut Session,
+    config: DetectorConfig,
+    frame: &Mat,
+) -> Result<Vec<FaceDetection>> {
+    let width = frame.cols();
+    let height = frame.rows();
+    const YUNET_INPUT_SIZE: i32 = 640;
+    if width > YUNET_INPUT_SIZE || height > YUNET_INPUT_SIZE {
+        bail!("CUDA YuNet input must fit within 640x640");
+    }
+    // This ONNX export has a fixed 640x640 input. OpenCV DNN can reshape it to
+    // smaller padded heights, while ONNX Runtime requires the declared square.
+    // Extra bottom/right anchors see only zero padding and are removed by score/NMS.
+    let padded_width = YUNET_INPUT_SIZE;
+    let padded_height = YUNET_INPUT_SIZE;
+    let mut padded = Mat::default();
+    core::copy_make_border(
+        frame,
+        &mut padded,
+        0,
+        padded_height - height,
+        0,
+        padded_width - width,
+        BORDER_CONSTANT,
+        Scalar::default(),
+    )?;
+    let blob = dnn::blob_from_image_def(&padded)?;
+    let input = Tensor::from_array((
+        [1_usize, 3, padded_height as usize, padded_width as usize],
+        blob.data_typed::<f32>()?.to_vec(),
+    ))?;
+    let outputs = session.run(ort::inputs!["input" => input])?;
+
+    let mut candidates = Vec::new();
+    for stride in [8_i32, 16, 32] {
+        let count = (padded_width / stride * (padded_height / stride)) as usize;
+        let cls_name = format!("cls_{stride}");
+        let obj_name = format!("obj_{stride}");
+        let bbox_name = format!("bbox_{stride}");
+        let kps_name = format!("kps_{stride}");
+        let cls = outputs[cls_name.as_str()].try_extract_tensor::<f32>()?.1;
+        let obj = outputs[obj_name.as_str()].try_extract_tensor::<f32>()?.1;
+        let bbox = outputs[bbox_name.as_str()].try_extract_tensor::<f32>()?.1;
+        let kps = outputs[kps_name.as_str()].try_extract_tensor::<f32>()?.1;
+        if cls.len() != count
+            || obj.len() != count
+            || bbox.len() != count * 4
+            || kps.len() != count * 10
+        {
+            bail!("YuNet CUDA output dimensions do not match stride {stride}");
+        }
+        decode_yunet_stride(
+            &mut candidates,
+            padded_width / stride,
+            stride,
+            config.score_threshold,
+            cls,
+            obj,
+            bbox,
+            kps,
+        );
+    }
+
+    let boxes = candidates
+        .iter()
+        .map(|face| {
+            Rect::new(
+                face.bounding_box.x as i32,
+                face.bounding_box.y as i32,
+                face.bounding_box.width as i32,
+                face.bounding_box.height as i32,
+            )
+        })
+        .collect::<Vector<_>>();
+    let scores = candidates
+        .iter()
+        .map(|face| face.score)
+        .collect::<Vector<_>>();
+    let mut indices = Vector::<i32>::new();
+    dnn::nms_boxes(
+        &boxes,
+        &scores,
+        config.score_threshold,
+        config.nms_threshold,
+        &mut indices,
+        1.0,
+        config.top_k,
+    )?;
+    Ok(indices
+        .iter()
+        .filter_map(|index| candidates.get(index as usize).copied())
+        .collect())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+fn decode_yunet_stride(
+    output: &mut Vec<FaceDetection>,
+    columns: i32,
+    stride: i32,
+    score_threshold: f32,
+    cls: &[f32],
+    obj: &[f32],
+    bbox: &[f32],
+    kps: &[f32],
+) {
+    for index in 0..cls.len() {
+        let score = (cls[index].clamp(0.0, 1.0) * obj[index].clamp(0.0, 1.0)).sqrt();
+        if score < score_threshold {
+            continue;
+        }
+        let row = index as i32 / columns;
+        let column = index as i32 % columns;
+        let center_x = (column as f32 + bbox[index * 4]) * stride as f32;
+        let center_y = (row as f32 + bbox[index * 4 + 1]) * stride as f32;
+        let width = bbox[index * 4 + 2].exp() * stride as f32;
+        let height = bbox[index * 4 + 3].exp() * stride as f32;
+        let mut landmarks = [Point2f::default(); LANDMARK_COUNT];
+        for (landmark_index, landmark) in landmarks.iter_mut().enumerate() {
+            landmark.x = (kps[index * 10 + landmark_index * 2] + column as f32) * stride as f32;
+            landmark.y = (kps[index * 10 + landmark_index * 2 + 1] + row as f32) * stride as f32;
+        }
+        output.push(FaceDetection {
+            bounding_box: Rect2f::new(
+                center_x - width * 0.5,
+                center_y - height * 0.5,
+                width,
+                height,
+            ),
+            landmarks,
+            score,
+        });
     }
 }
 
@@ -373,6 +575,26 @@ mod tests {
         ] {
             assert!(config.validate().is_err());
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn decodes_cuda_yunet_stride_output() {
+        let mut output = Vec::new();
+        decode_yunet_stride(
+            &mut output,
+            2,
+            8,
+            0.9,
+            &[0.0, 1.0],
+            &[0.0, 1.0],
+            &[0.0; 8],
+            &[0.0; 20],
+        );
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].bounding_box, Rect2f::new(4.0, -4.0, 8.0, 8.0));
+        assert_eq!(output[0].landmarks, [Point2f::new(8.0, 0.0); 5]);
+        assert_eq!(output[0].score, 1.0);
     }
 
     #[test]
