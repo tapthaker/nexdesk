@@ -508,8 +508,8 @@ async fn handle_control(socket: SeqPacket, peer: String) {
             Ok(length) => {
                 let packet = &buffer[..length];
                 println!("bluetooth-hid peer={peer} channel=control received={packet:02x?}");
-                if matches!(packet.first(), Some(0x70 | 0x71)) {
-                    let _ = socket.send(&[0x00]).await;
+                if let Some(response) = control_response(packet) {
+                    let _ = socket.send(response).await;
                 }
             }
             Err(error) => {
@@ -519,6 +519,14 @@ async fn handle_control(socket: SeqPacket, peer: String) {
         }
     }
     println!("bluetooth-hid peer={peer} channel=control state=disconnected");
+}
+
+fn control_response(packet: &[u8]) -> Option<&'static [u8]> {
+    match packet.first().copied()? {
+        0x70 | 0x71 => Some(&[0x00]),
+        transaction if transaction & 0xf0 == 0x50 => Some(&[0x00]),
+        _ => None,
+    }
 }
 
 async fn handle_interrupt(socket: SeqPacket, peer: String) {
@@ -673,6 +681,16 @@ mod tests {
         assert!(record.contains("0x0013"));
         assert!(record.contains("05010906A1018501"));
         assert!(record.contains("Nexdesk Keyboard"));
+    }
+
+    #[test]
+    fn acknowledges_hid_control_and_set_report_requests() {
+        assert_eq!(control_response(&[0x71]), Some(&[0x00][..]));
+        assert_eq!(
+            control_response(&[0x53, 0xc6, 0x01, 0x12, 0x02, 0x2c]),
+            Some(&[0x00][..])
+        );
+        assert_eq!(control_response(&[0x41, 0x90]), None);
     }
 
     #[test]
