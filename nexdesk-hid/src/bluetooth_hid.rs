@@ -464,33 +464,25 @@ async fn maintain_trackpad(
                     );
                 } else {
                     println!("trackpad peer={trackpad} mode=native-multitouch state=connected");
-                    let mut control_buffer = [0_u8; 64];
+                    // Keep the control socket alive but do not poll it: this device
+                    // reports an idle receive timeout even while its interrupt stream
+                    // remains healthy.
+                    let _control = control;
                     let mut interrupt_buffer = [0_u8; 512];
                     loop {
-                        tokio::select! {
-                            result = interrupt.recv(&mut interrupt_buffer) => match result {
-                                Ok(0) => break,
-                                Ok(length) => {
-                                    let packet = interrupt_buffer[..length].to_vec();
-                                    if events.send(RouterEvent::TrackpadPacket(packet)).is_err() {
-                                        return;
-                                    }
+                        match interrupt.recv(&mut interrupt_buffer).await {
+                            Ok(0) => break,
+                            Ok(length) => {
+                                let packet = interrupt_buffer[..length].to_vec();
+                                if events.send(RouterEvent::TrackpadPacket(packet)).is_err() {
+                                    return;
                                 }
-                                Err(error) => {
-                                    eprintln!("trackpad peer={trackpad} channel=interrupt error={error}");
-                                    break;
-                                }
-                            },
-                            result = control.recv(&mut control_buffer) => match result {
-                                Ok(0) => break,
-                                Ok(length) => println!(
-                                    "trackpad peer={trackpad} channel=control received={:02x?}",
-                                    &control_buffer[..length]
-                                ),
-                                Err(error) => {
-                                    eprintln!("trackpad peer={trackpad} channel=control error={error}");
-                                    break;
-                                }
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "trackpad peer={trackpad} channel=interrupt error={error}"
+                                );
+                                break;
                             }
                         }
                     }
