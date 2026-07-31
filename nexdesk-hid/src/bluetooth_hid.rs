@@ -10,7 +10,7 @@ use std::{
 
 use bluer::{
     agent::Agent,
-    l2cap::{SeqPacket, SeqPacketListener, Socket, SocketAddr},
+    l2cap::{Security, SecurityLevel, SeqPacket, SeqPacketListener, Socket, SocketAddr},
     rfcomm::{Profile, Role},
     Address, AddressType, Uuid,
 };
@@ -462,7 +462,7 @@ async fn maintain_trackpad(
     loop {
         let connection = {
             let _guard = connection_gate.lock().await;
-            connect_hid_host(local_address, trackpad_address).await
+            connect_hid_host(local_address, trackpad_address, Some(SecurityLevel::Medium)).await
         };
         match connection {
             Ok((control, interrupt)) => {
@@ -537,7 +537,7 @@ async fn maintain_outbound_host(
     loop {
         let connection = {
             let _guard = connection_gate.lock().await;
-            connect_hid_host(local_address, remote_address).await
+            connect_hid_host(local_address, remote_address, None).await
         };
         match connection {
             Ok((control, interrupt)) => {
@@ -579,14 +579,21 @@ async fn maintain_outbound_host(
 async fn connect_hid_host(
     local_address: Address,
     remote_address: Address,
+    security_level: Option<SecurityLevel>,
 ) -> Result<(SeqPacket, SeqPacket)> {
     async fn connect_channel(
         local_address: Address,
         remote_address: Address,
         psm: u16,
+        security_level: Option<SecurityLevel>,
     ) -> Result<SeqPacket> {
         let socket = Socket::<SeqPacket>::new_seq_packet()
             .wrap_err("failed to create an outbound L2CAP socket")?;
+        if let Some(level) = security_level {
+            socket
+                .set_security(Security { level, key_size: 0 })
+                .wrap_err("failed to require authenticated L2CAP security")?;
+        }
         socket
             .bind(SocketAddr::new(local_address, AddressType::BrEdr, 0))
             .wrap_err("failed to bind an outbound L2CAP socket to the HID adapter")?;
@@ -599,8 +606,20 @@ async fn connect_hid_host(
         .wrap_err_with(|| format!("failed to connect outbound HID PSM 0x{psm:04x}"))
     }
 
-    let control = connect_channel(local_address, remote_address, HID_CONTROL_PSM).await?;
-    let interrupt = connect_channel(local_address, remote_address, HID_INTERRUPT_PSM).await?;
+    let control = connect_channel(
+        local_address,
+        remote_address,
+        HID_CONTROL_PSM,
+        security_level,
+    )
+    .await?;
+    let interrupt = connect_channel(
+        local_address,
+        remote_address,
+        HID_INTERRUPT_PSM,
+        security_level,
+    )
+    .await?;
     Ok((control, interrupt))
 }
 
