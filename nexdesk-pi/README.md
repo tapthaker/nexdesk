@@ -115,10 +115,15 @@ ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi calibrate right \
 
 Each command collects 60 valid face samples and creates or replaces that display's profile in `/var/lib/nexdesk/calibration.json`. Labels may be any stable display names up to 64 bytes. The file contains the sample mean and standard deviation for all normalized head features and is installed atomically.
 
-## Planned commands
+## Attention tracking
 
-```text
-nexdesk-pi track
+Run calibrated classification continuously:
+
+```bash
+ssh -t root@nexdesk-pi.lan /usr/local/bin/nexdesk-pi track \
+  --width 1280 --height 720
 ```
 
-The attention state machine and Bluetooth output will be added as separate, tested changes.
+The tracker emits a `focus` line after attention remains on a display for 300 ms and enforces a 500 ms cooldown between changes. Distant poses and classifications without a clear advantage over the next-nearest display are treated as unknown and reset the pending dwell period. Use `--verbose` to inspect every classification, normalized distance, and margin; use `--frames N` for bounded diagnostics.
+
+Bluetooth output will be added as a separate, tested change.

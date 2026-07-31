@@ -1,3 +1,4 @@
+mod attention;
 mod calibration;
 mod camera;
 mod vision;
@@ -10,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use attention::{AttentionClassifier, AttentionTracker};
 use calibration::{validate_label, CalibrationProfile, CalibrationSet};
 use camera::{Camera, CameraConfig};
 use clap::{Args, Parser, Subcommand};
@@ -114,6 +116,48 @@ enum Command {
         #[arg(long, default_value = DEFAULT_CALIBRATION_PATH)]
         output: PathBuf,
     },
+
+    /// Classify attention continuously using calibrated display profiles.
+    Track {
+        #[command(flatten)]
+        camera: CameraArgs,
+
+        /// Stop after this many frames; omit to run continuously.
+        #[arg(long)]
+        frames: Option<NonZeroU32>,
+
+        /// Maximum frame width passed to YuNet.
+        #[arg(long, default_value = "640")]
+        inference_width: NonZeroU32,
+
+        /// Maximum normalized distance accepted as a calibrated display.
+        #[arg(long, default_value_t = 4.0)]
+        maximum_distance: f32,
+
+        /// Minimum distance advantage over the next-nearest display.
+        #[arg(long, default_value_t = 0.5)]
+        minimum_margin: f32,
+
+        /// Continuous attention required before changing focus.
+        #[arg(long, default_value_t = 300)]
+        dwell_ms: u64,
+
+        /// Minimum time between focus changes.
+        #[arg(long, default_value_t = 500)]
+        cooldown_ms: u64,
+
+        /// Print every per-frame classification in addition to focus changes.
+        #[arg(long)]
+        verbose: bool,
+
+        /// Path to the YuNet ONNX model.
+        #[arg(long, default_value = DEFAULT_MODEL_PATH)]
+        model: PathBuf,
+
+        /// Calibration JSON file to load.
+        #[arg(long, default_value = DEFAULT_CALIBRATION_PATH)]
+        calibration: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -150,6 +194,31 @@ fn main() -> Result<()> {
             inference_width,
             model,
             output,
+        )?,
+        Command::Track {
+            camera,
+            frames,
+            inference_width,
+            maximum_distance,
+            minimum_margin,
+            dwell_ms,
+            cooldown_ms,
+            verbose,
+            model,
+            calibration,
+        } => track(
+            camera,
+            TrackOptions {
+                frames,
+                inference_width,
+                maximum_distance,
+                minimum_margin,
+                dwell: Duration::from_millis(dwell_ms),
+                cooldown: Duration::from_millis(cooldown_ms),
+                verbose,
+                model,
+                calibration,
+            },
         )?,
     }
 
@@ -281,6 +350,81 @@ fn calibrate(
     Ok(())
 }
 
+struct TrackOptions {
+    frames: Option<NonZeroU32>,
+    inference_width: NonZeroU32,
+    maximum_distance: f32,
+    minimum_margin: f32,
+    dwell: Duration,
+    cooldown: Duration,
+    verbose: bool,
+    model: PathBuf,
+    calibration: PathBuf,
+}
+
+fn track(camera_args: CameraArgs, options: TrackOptions) -> Result<()> {
+    let calibration = CalibrationSet::load(&options.calibration)?;
+    let classifier = AttentionClassifier::new(
+        &calibration,
+        options.maximum_distance,
+        options.minimum_margin,
+    )?;
+    let mut tracker = AttentionTracker::new(options.dwell, options.cooldown);
+    let mut camera = Camera::open(camera_args.into())?;
+    let mut detector = YuNetDetector::load(
+        &options.model,
+        Size::new(camera_args.width as i32, camera_args.height as i32),
+        DetectorConfig::default(),
+    )?;
+    let started = Instant::now();
+    let mut frame_number = 0_u32;
+
+    while options
+        .frames
+        .is_none_or(|maximum| frame_number < maximum.get())
+    {
+        frame_number += 1;
+        let frame = camera.read()?;
+        let detections = detector.detect_resized(&frame, options.inference_width.get())?;
+        let frame_size = frame.size()?;
+        let classification = primary_face(&detections)
+            .map(|face| HeadFeatures::from_detection(face, frame_size))
+            .transpose()?
+            .and_then(|features| classifier.classify(features));
+
+        if options.verbose {
+            if let Some(classification) = &classification {
+                println!(
+                    "frame={frame_number} attention={} distance={:.3} margin={:.3}",
+                    classification.label, classification.distance, classification.margin
+                );
+            } else {
+                println!("frame={frame_number} attention=unknown");
+            }
+        }
+
+        if let Some(change) = tracker.observe(
+            classification
+                .as_ref()
+                .map(|classification| classification.label.as_str()),
+            started.elapsed(),
+        ) {
+            println!(
+                "focus previous={} current={}",
+                change.previous.as_deref().unwrap_or("none"),
+                change.current
+            );
+            io::stdout().flush()?;
+        }
+    }
+
+    println!(
+        "summary frames={frame_number} current={}",
+        tracker.current().unwrap_or("none")
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +492,34 @@ mod tests {
                 assert_eq!(output, PathBuf::from(DEFAULT_CALIBRATION_PATH));
             }
             _ => panic!("expected calibrate command"),
+        }
+    }
+
+    #[test]
+    fn parses_track_defaults() {
+        let cli = Cli::try_parse_from(["nexdesk-pi", "track"]).unwrap();
+        match cli.command {
+            Command::Track {
+                frames,
+                inference_width,
+                maximum_distance,
+                minimum_margin,
+                dwell_ms,
+                cooldown_ms,
+                verbose,
+                calibration,
+                ..
+            } => {
+                assert_eq!(frames, None);
+                assert_eq!(inference_width.get(), 640);
+                assert_eq!(maximum_distance, 4.0);
+                assert_eq!(minimum_margin, 0.5);
+                assert_eq!(dwell_ms, 300);
+                assert_eq!(cooldown_ms, 500);
+                assert!(!verbose);
+                assert_eq!(calibration, PathBuf::from(DEFAULT_CALIBRATION_PATH));
+            }
+            _ => panic!("expected track command"),
         }
     }
 
