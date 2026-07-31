@@ -55,7 +55,7 @@ The persistent service keeps discovery and new pairing disabled. Open a bounded 
 scripts/open-hid-pairing.sh
 ```
 
-Override the duration with `NEXDESK_HID_PAIRING_SECONDS`. The pairing server advertises `Nexdesk Keyboard` and remains active after discovery closes; the persistent switch resumes on reboot.
+Override the duration with `NEXDESK_HID_PAIRING_SECONDS`. The pairing server advertises `Nexdesk Input` and remains active after discovery closes; the persistent switch resumes on reboot.
 
 BlueZ's Classic `input` plugin normally owns the HID control and interrupt PSMs. `systemd/bluetooth-nexdesk-hid.conf` disables only that plugin. BlueZ BLE HOG support remains enabled to receive the SliceMK.
 

@@ -12,6 +12,8 @@ use color_eyre::eyre::Result;
 use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
 use routing::Destination;
 
+const DEFAULT_ALIAS: &str = "Nexdesk Input";
+
 #[derive(Debug, Parser)]
 #[command(version, about = "Low-latency manual Bluetooth HID keyboard switch")]
 struct Cli {
@@ -28,7 +30,7 @@ enum Command {
         adapter: String,
 
         /// Bluetooth name advertised to host computers.
-        #[arg(long, default_value = "Nexdesk Keyboard")]
+        #[arg(long, default_value = DEFAULT_ALIAS)]
         alias: String,
 
         /// Input event device path; omit to discover the device by name.
@@ -63,7 +65,7 @@ enum Command {
         adapter: String,
 
         /// Bluetooth name advertised to host computers.
-        #[arg(long, default_value = "Nexdesk Keyboard")]
+        #[arg(long, default_value = DEFAULT_ALIAS)]
         alias: String,
 
         /// Enable discovery and pairing for this many seconds.

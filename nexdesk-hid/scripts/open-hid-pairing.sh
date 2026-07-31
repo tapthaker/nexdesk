@@ -17,6 +17,6 @@ ssh "$HOST" "set -e
         /usr/local/bin/nexdesk-hid hid-server --adapter '$ADAPTER' \
         --pairing-seconds '$PAIRING_SECONDS'"
 
-printf 'Opened Nexdesk Keyboard pairing on %s for %s seconds.\n' \
+printf 'Opened Nexdesk Input pairing on %s for %s seconds.\n' \
     "$HOST" "$PAIRING_SECONDS"
 printf 'The HID server remains active after discovery closes. The persistent service resumes on reboot.\n'
