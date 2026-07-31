@@ -16,3 +16,6 @@ opencv = { version = "0.100", default-features = false, features = ["clang-runti
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time"] }
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["api-22", "cuda", "load-dynamic", "std"] }

@@ -677,7 +677,8 @@ fn gaze(camera_args: CameraArgs, frames: NonZeroU32, inference_width: NonZeroU32
     )?;
     let mut attention_mesh = AttentionMesh::load_embedded()?;
     println!(
-        "gaze model=face-landmarker outputs={:?}",
+        "gaze model=face-landmarker backend={} outputs={:?}",
+        attention_mesh.backend_name(),
         attention_mesh.output_names()
     );
     let mut valid = 0_u32;

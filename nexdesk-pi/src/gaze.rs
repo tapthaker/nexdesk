@@ -1,3 +1,6 @@
+#[cfg(target_arch = "x86_64")]
+use std::mem::ManuallyDrop;
+
 use color_eyre::eyre::{bail, Result, WrapErr};
 use opencv::{
     core::{Mat, Point2f, Scalar, Size, Vector, BORDER_CONSTANT, CV_32F},
@@ -6,9 +9,14 @@ use opencv::{
     prelude::{MatTrait, MatTraitConst, MatTraitConstManual, NetTraitConst, VectorToVec},
 };
 
+#[cfg(target_arch = "x86_64")]
+use ort::{ep, session::Session, value::Tensor};
+
 use crate::{embedded_models, vision::FaceDetection};
 
 const INPUT_SIZE: i32 = 256;
+#[cfg(target_arch = "x86_64")]
+const DEFAULT_ONNX_RUNTIME_PATH: &str = "/opt/onnxruntime-gpu/lib/libonnxruntime.so";
 const LANDMARK_DIMS: usize = 3;
 const LANDMARK_COUNT: usize = 478;
 const LEFT_IRIS_CENTER: usize = 468;
@@ -25,13 +33,49 @@ pub struct GazeFeatures {
     pub presence: f32,
 }
 
+enum AttentionBackend {
+    OpenCv {
+        net: Net,
+        output_names: Vector<String>,
+    },
+    // ONNX Runtime 1.22's CUDA provider crashes while destroying a dynamically
+    // loaded session. The process owns exactly one session for its lifetime, so
+    // intentionally retain it until process exit.
+    #[cfg(target_arch = "x86_64")]
+    Cuda { session: ManuallyDrop<Session> },
+}
+
 pub struct AttentionMesh {
-    net: Net,
-    output_names: Vector<String>,
+    backend: AttentionBackend,
 }
 
 impl AttentionMesh {
     pub fn load_embedded() -> Result<Self> {
+        let requested = std::env::var("NEXDESK_GAZE_BACKEND")
+            .unwrap_or_else(|_| "auto".to_owned())
+            .to_ascii_lowercase();
+        if !matches!(requested.as_str(), "auto" | "cuda" | "opencv") {
+            bail!("NEXDESK_GAZE_BACKEND must be auto, cuda, or opencv");
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if requested != "opencv" {
+            match Self::load_cuda() {
+                Ok(mesh) => {
+                    println!("gaze backend=cuda");
+                    return Ok(mesh);
+                }
+                Err(error) if requested == "auto" => {
+                    eprintln!("gaze backend=cuda state=unavailable error={error:#}");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        if requested == "cuda" {
+            bail!("CUDA gaze inference is available only on x86_64 builds");
+        }
+
         let model = Vector::from_slice(embedded_models::FACE_LANDMARKER);
         let net = dnn::read_net_from_onnx_buffer(&model)
             .wrap_err("failed to load the embedded face-landmarker ONNX model")?;
@@ -43,11 +87,45 @@ impl AttentionMesh {
                 bail!("face-landmarker model is missing output {name:?}");
             }
         }
-        Ok(Self { net, output_names })
+        println!("gaze backend=opencv");
+        Ok(Self {
+            backend: AttentionBackend::OpenCv { net, output_names },
+        })
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn load_cuda() -> Result<Self> {
+        let runtime_path = std::env::var("NEXDESK_ONNXRUNTIME_PATH")
+            .unwrap_or_else(|_| DEFAULT_ONNX_RUNTIME_PATH.to_owned());
+        ort::init_from(&runtime_path)
+            .wrap_err_with(|| format!("failed to load ONNX Runtime from {runtime_path}"))?
+            .commit();
+        let session = Session::builder()?
+            .with_execution_providers([ep::CUDA::default().build().error_on_failure()])
+            .map_err(|error| color_eyre::eyre::eyre!(error.to_string()))?
+            .commit_from_memory(embedded_models::FACE_LANDMARKER)
+            .wrap_err("failed to load the embedded face landmarker with CUDA")?;
+        Ok(Self {
+            backend: AttentionBackend::Cuda {
+                session: ManuallyDrop::new(session),
+            },
+        })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.backend {
+            AttentionBackend::OpenCv { .. } => "opencv",
+            #[cfg(target_arch = "x86_64")]
+            AttentionBackend::Cuda { .. } => "cuda",
+        }
     }
 
     pub fn output_names(&self) -> Vec<String> {
-        self.output_names.to_vec()
+        match &self.backend {
+            AttentionBackend::OpenCv { output_names, .. } => output_names.to_vec(),
+            #[cfg(target_arch = "x86_64")]
+            AttentionBackend::Cuda { .. } => vec!["landmarks".to_owned(), "score".to_owned()],
+        }
     }
 
     pub fn estimate(&mut self, frame: &Mat, face: &FaceDetection) -> Result<GazeFeatures> {
@@ -64,23 +142,39 @@ impl AttentionMesh {
             false,
             CV_32F,
         )?;
-        self.net.set_input_def(&blob)?;
-        let mut outputs = Vector::<Mat>::new();
-        self.net.forward(&mut outputs, &self.output_names)?;
 
-        let output = |name: &str| -> Result<Mat> {
-            let index = self
-                .output_names
-                .iter()
-                .position(|output| output == name)
-                .ok_or_else(|| color_eyre::eyre::eyre!("missing landmarker output {name:?}"))?;
-            outputs
-                .get(index)
-                .wrap_err_with(|| format!("failed to read landmarker output {name:?}"))
-        };
-        let landmarks = output("landmarks")?;
-        let score = output("score")?;
-        gaze_from_outputs(landmarks.data_typed::<f32>()?, score.data_typed::<f32>()?)
+        match &mut self.backend {
+            AttentionBackend::OpenCv { net, output_names } => {
+                net.set_input_def(&blob)?;
+                let mut outputs = Vector::<Mat>::new();
+                net.forward(&mut outputs, output_names)?;
+                let output = |name: &str| -> Result<Mat> {
+                    let index = output_names
+                        .iter()
+                        .position(|output| output == name)
+                        .ok_or_else(|| {
+                            color_eyre::eyre::eyre!("missing landmarker output {name:?}")
+                        })?;
+                    outputs
+                        .get(index)
+                        .wrap_err_with(|| format!("failed to read landmarker output {name:?}"))
+                };
+                let landmarks = output("landmarks")?;
+                let score = output("score")?;
+                gaze_from_outputs(landmarks.data_typed::<f32>()?, score.data_typed::<f32>()?)
+            }
+            #[cfg(target_arch = "x86_64")]
+            AttentionBackend::Cuda { session } => {
+                let input = Tensor::from_array((
+                    [1_usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize],
+                    blob.data_typed::<f32>()?.to_vec(),
+                ))?;
+                let outputs = session.run(ort::inputs!["input" => input])?;
+                let landmarks = outputs["landmarks"].try_extract_tensor::<f32>()?.1;
+                let score = outputs["score"].try_extract_tensor::<f32>()?.1;
+                gaze_from_outputs(landmarks, score)
+            }
+        }
     }
 }
 
