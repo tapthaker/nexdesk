@@ -3,6 +3,12 @@ set -euo pipefail
 
 HOST=${NEXDESK_ROUTER_HOST:-${NEXDESK_LINUX_HOST:-nexdesk-pi}}
 KEYBOARD_ADAPTER=${NEXDESK_KEYBOARD_ADAPTER:-88:A2:9E:5E:6D:88}
+ENABLE_TRACKPAD=${NEXDESK_ENABLE_TRACKPAD:-0}
+
+if [[ $ENABLE_TRACKPAD != 0 && $ENABLE_TRACKPAD != 1 ]]; then
+    echo "NEXDESK_ENABLE_TRACKPAD must be 0 or 1" >&2
+    exit 1
+fi
 
 ssh "$HOST" "set -e
     sudo systemctl stop nexdesk-trackpad-pairing.service nexdesk-hid-pairing.service 2>/dev/null || true
@@ -13,7 +19,16 @@ ssh "$HOST" "set -e
     test -n \"\$keyboard_hci\"
     sudo busctl set-property org.bluez /org/bluez/\"\$keyboard_hci\" \
         org.bluez.Adapter1 Powered b true
-    sudo systemctl enable nexdesk-hid.service nexdesk-trackpad.service
-    sudo systemctl start nexdesk-hid.service nexdesk-trackpad.service"
+    sudo systemctl enable nexdesk-hid.service
+    sudo systemctl start nexdesk-hid.service
+    if [ '$ENABLE_TRACKPAD' = 1 ]; then
+        sudo systemctl enable --now nexdesk-trackpad.service
+    else
+        sudo systemctl disable --now nexdesk-trackpad.service 2>/dev/null || true
+    fi"
 
-printf 'Resumed keyboard and trackpad routing on %s.\n' "$HOST"
+if [[ $ENABLE_TRACKPAD == 1 ]]; then
+    printf 'Resumed keyboard and experimental trackpad routing on %s.\n' "$HOST"
+else
+    printf 'Resumed stable keyboard-only routing on %s.\n' "$HOST"
+fi
