@@ -61,6 +61,25 @@ BlueZ's Classic `input` plugin normally owns the HID control and interrupt PSMs.
 
 BlueZ's SDP profile registry is shared by all controllers. HID and PnP service records are therefore registered only during explicit pairing windows. Normal routing keeps the adapter-specific L2CAP listeners active without advertising either identity's descriptor on the other controller.
 
+## Isolated trackpad service
+
+The UB500 runs a separate `Nexdesk Trackpad` identity with the original A1535 descriptor and Apple PnP identity. The trackpad service proxies native interrupt reports and host control/feature transactions to the physical trackpad. It follows `/run/nexdesk-hid/selected` and sends an empty contact frame to both sides of every handoff.
+
+Install the unit without starting it:
+
+```bash
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/install-trackpad-service.sh
+```
+
+Pairing one identity temporarily powers off the other controller because BlueZ's SDP registry is global:
+
+```bash
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/open-trackpad-pairing.sh
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/resume-hid-routing.sh
+```
+
+The persistent trackpad route uses the UB500 `6C:4C:BC:B5:44:FE`, physical A1535 `00:81:2A:90:96:9A`, and the same left/right host addresses as the keyboard.
+
 ## Commands
 
 Run the switch directly:
