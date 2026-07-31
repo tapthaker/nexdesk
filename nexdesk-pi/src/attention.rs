@@ -176,7 +176,6 @@ impl AttentionTracker {
                 since: now,
                 fast_since: high_confidence.then_some(now),
             });
-            return None;
         }
 
         let candidate = self.candidate.as_mut().expect("candidate was set above");
@@ -312,6 +311,22 @@ mod tests {
         assert!(tracker
             .observe_confident(Some("left"), true, Duration::from_millis(100))
             .is_some());
+    }
+
+    #[test]
+    fn zero_fast_dwell_switches_on_first_high_confidence_observation() {
+        let mut tracker = AttentionTracker::with_fast_dwell(
+            Duration::from_millis(100),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            tracker.observe_confident(Some("left"), true, Duration::ZERO),
+            Some(FocusChange {
+                previous: None,
+                current: "left".to_owned(),
+            })
+        );
     }
 
     #[test]
