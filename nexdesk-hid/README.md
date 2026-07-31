@@ -80,6 +80,8 @@ NEXDESK_ROUTER_HOST=nexdesk-pi scripts/resume-hid-routing.sh
 
 The persistent trackpad route uses the UB500 `6C:4C:BC:B5:44:FE`, physical A1535 `00:81:2A:90:96:9A`, and the same left/right host addresses as the keyboard.
 
+See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/data-plane invariants, unresolved protocol questions, and acceptance gates.
+
 ## Commands
 
 Run the switch directly:

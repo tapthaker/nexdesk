@@ -1,0 +1,64 @@
+# Magic Trackpad proxy architecture
+
+The proxy is a Bluetooth endpoint, not a radio repeater. It terminates the encrypted Classic HID connection from the physical Magic Trackpad and independently terminates one HID connection for every destination host.
+
+## Invariants
+
+### Data plane
+
+- Read decrypted HIDP interrupt payloads directly from the physical trackpad's L2CAP interrupt channel.
+- Forward touch, pointer, click, scroll, and native multitouch reports only to the selected host.
+- Keep every non-selected host's interrupt channel connected but idle.
+- Send an empty native contact frame to the old and new hosts during every handoff.
+- Send an empty native contact frame when the physical trackpad disconnects.
+
+### Control plane
+
+- Keep a control channel open for every bonded host, regardless of selection.
+- Process control requests from selected and non-selected hosts concurrently.
+- Serialize requests sent to the physical trackpad because its control channel is request/response ordered and has no transaction IDs.
+- Return each physical response only to the host that issued the corresponding request.
+- Handle host-local HID state, such as protocol and idle mode, independently when forwarding it would create cross-host state leakage.
+- Do not route control traffic according to the active data-plane destination.
+- Return an explicit HID `not ready` response rather than silently dropping a request while the physical control channel is unavailable.
+
+## Current implementation
+
+`trackpad_hid` uses three independent Classic Bluetooth HID sessions on the dedicated trackpad controller:
+
+```text
+Physical Magic Trackpad -> control broker -> Omarchy control channel
+                                  `-------> macOS control channel
+Physical Magic Trackpad -> selected-only data router -> active host
+```
+
+Every host control handler submits requests to one serialized physical-control broker. Interrupt reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`.
+
+The keyboard uses a different Bluetooth controller and address. BlueZ's global SDP registry is enabled only during explicit, isolated pairing windows so the keyboard and trackpad descriptors cannot contaminate each other's host cache entries.
+
+## Experimental questions
+
+Before production use, capture and classify:
+
+- macOS and Linux feature-report initialization sequences;
+- repeated capability, battery, and keep-alive requests;
+- requests received while each host is inactive;
+- host-local protocol and idle-state transactions;
+- behavior while the physical trackpad sleeps or reconnects;
+- conflicting or repeated feature writes from both hosts;
+- sustained native `0x31` report delivery and gesture recognition;
+- radio stability with one physical-trackpad connection and two host connections on one controller.
+
+Responses that represent immutable capabilities may need to be cached or emulated so sleeping hardware does not make an inactive host tear down its session. Configuration writes must be classified before deciding whether to forward, deduplicate, or virtualize them.
+
+## Acceptance gates
+
+The proxy is not considered complete until all of the following hold:
+
+1. Both hosts remain bonded and both HID channel pairs remain connected.
+2. Inactive-host control requests receive valid responses.
+3. Movement, clicks, scrolling, and native gestures work on each host.
+4. Switching routes no data-plane reports to the inactive host.
+5. Repeated switching leaves no stuck keys or contacts.
+6. Physical-trackpad sleep and reconnect do not require host re-pairing.
+7. Keyboard operation and its Bluetooth identity remain unchanged.
