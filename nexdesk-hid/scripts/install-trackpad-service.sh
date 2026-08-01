@@ -9,6 +9,8 @@ scp "$CRATE_DIR/systemd/nexdesk-trackpad.service" \
     "$HOST:/tmp/nexdesk-trackpad.service"
 scp "$CRATE_DIR/scripts/bluez-device-id.sh" \
     "$HOST:/tmp/nexdesk-bluez-device-id"
+scp "$CRATE_DIR/scripts/trackpad-link-mode.sh" \
+    "$HOST:/tmp/nexdesk-trackpad-link-mode"
 ssh "$HOST" 'set -e
     was_active=0
     if sudo systemctl is-active --quiet nexdesk-trackpad.service; then
@@ -20,7 +22,10 @@ ssh "$HOST" 'set -e
     sudo install -d -m 0755 /usr/local/libexec
     sudo install -m 0755 /tmp/nexdesk-bluez-device-id \
         /usr/local/libexec/nexdesk-bluez-device-id
-    rm -f /tmp/nexdesk-trackpad.service /tmp/nexdesk-bluez-device-id
+    sudo install -m 0755 /tmp/nexdesk-trackpad-link-mode \
+        /usr/local/libexec/nexdesk-trackpad-link-mode
+    rm -f /tmp/nexdesk-trackpad.service /tmp/nexdesk-bluez-device-id \
+        /tmp/nexdesk-trackpad-link-mode
     sudo systemctl daemon-reload
     if [ "$was_active" = 1 ]; then
         sudo systemctl start nexdesk-trackpad.service
