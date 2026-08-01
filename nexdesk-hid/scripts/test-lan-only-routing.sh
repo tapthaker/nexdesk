@@ -72,6 +72,12 @@ grep -Fxq 'ExecStart=/usr/local/libexec/nexdesk-lan-only apply' "$UNIT"
 grep -Fxq 'ExecStop=/usr/local/libexec/nexdesk-lan-only remove' "$UNIT"
 grep -Fq 'BOUND|RENEW|REBIND|REBOOT|TIMEOUT' "$HOOK"
 grep -Fq '/usr/local/libexec/nexdesk-lan-only refresh' "$HOOK"
+grep -Fq '/run/nexdesk-lan-only.enabled' "$POLICY"
+grep -Fq '/run/nexdesk-lan-only.enabled' "$HOOK"
+if grep -Fq '/run/nexdesk-hid/' "$POLICY" "$HOOK"; then
+    echo 'LAN-only state must not use the keyboard service RuntimeDirectory' >&2
+    exit 1
+fi
 
 if "$INSTALLER" >/dev/null 2>&1; then
     echo 'installer changed routing without explicit opt-in' >&2

@@ -5,7 +5,7 @@ IP_BIN=${NEXDESK_IP_BIN:-ip}
 INTERFACE=${NEXDESK_LAN_INTERFACE:-eth0}
 IPV4_LAN=${NEXDESK_IPV4_LAN:-192.168.86.0/24}
 IPV4_GATEWAY=${NEXDESK_IPV4_GATEWAY:-192.168.86.1}
-STATE_FILE=${NEXDESK_LAN_ONLY_STATE:-/run/nexdesk-hid/lan-only.enabled}
+STATE_FILE=${NEXDESK_LAN_ONLY_STATE:-/run/nexdesk-lan-only.enabled}
 
 remove_rule() {
     "$IP_BIN" "$@" 2>/dev/null || true

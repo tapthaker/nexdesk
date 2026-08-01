@@ -2,7 +2,7 @@
 
 case "${reason:-}" in
     BOUND|RENEW|REBIND|REBOOT|TIMEOUT)
-        if [ -e /run/nexdesk-hid/lan-only.enabled ]; then
+        if [ -e /run/nexdesk-lan-only.enabled ]; then
             /usr/local/libexec/nexdesk-lan-only refresh
         fi
         ;;
