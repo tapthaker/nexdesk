@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -491,6 +491,7 @@ async fn run_physical_connection(
 ) {
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
+    let mut observed_report_ids = BTreeSet::new();
     loop {
         tokio::select! {
             result = interrupt.recv(&mut interrupt_buffer) => match result {
@@ -498,10 +499,10 @@ async fn run_physical_connection(
                 Ok(length) => {
                     report_count += 1;
                     let packet = interrupt_buffer[..length].to_vec();
-                    if should_log_report_count(report_count) {
+                    let report_id = packet.get(1).copied().unwrap_or_default();
+                    if observed_report_ids.insert(report_id) || should_log_report_count(report_count) {
                         println!(
-                            "trackpad-source peer={peer} reports={report_count} report_id=0x{:02x} bytes={length}",
-                            packet.get(1).copied().unwrap_or_default()
+                            "trackpad-source peer={peer} reports={report_count} report_id=0x{report_id:02x} bytes={length}"
                         );
                     }
                     if events.send(SourceEvent::Packet(packet)).is_err() {
