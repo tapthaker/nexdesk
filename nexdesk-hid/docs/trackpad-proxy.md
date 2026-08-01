@@ -8,6 +8,7 @@ The proxy is a Bluetooth endpoint, not a radio repeater. It terminates the encry
 
 - Read decrypted HIDP interrupt payloads directly from the physical trackpad's L2CAP interrupt channel.
 - Forward touch, pointer, click, scroll, and native multitouch reports only to the selected host.
+- Preserve click, contact-count, contact-ID, contact-state, and release transitions immediately; only stale intermediate coordinate snapshots may be coalesced when the source report rate exceeds destination airtime.
 - Keep every non-selected host's interrupt channel connected but idle.
 - Send an empty native contact frame to the old and new hosts during every handoff.
 - Send an empty native contact frame when the physical trackpad disconnects.
@@ -32,7 +33,7 @@ Physical Magic Trackpad -> control broker -> Omarchy control channel
 Physical Magic Trackpad -> selected-only data router -> active host
 ```
 
-Host control handlers virtualize mutable Apple feature writes and known immutable capability reads. Selector state is kept per host, so macOS and Linux cannot overwrite the physical Trackpad's shared vendor state. Unknown read-only requests may use the serialized physical-control broker. The physical interrupt reader runs independently of control transactions, and reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`. Source and host interrupt sockets force their Bluetooth links into the active power state to avoid HID traffic waiting for sniff intervals. Rate-limited forwarding telemetry reports queue, socket-send, and total userspace latency percentiles every 256 reports.
+Host control handlers virtualize mutable Apple feature writes and known immutable capability reads. Selector state is kept per host, so macOS and Linux cannot overwrite the physical Trackpad's shared vendor state. Unknown read-only requests may use the serialized physical-control broker. The physical interrupt reader runs independently of control transactions, and reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`. Source and host interrupt sockets force their Bluetooth links into the active power state to avoid HID traffic waiting for sniff intervals. Stable native coordinate snapshots are reduced to the latest frame on a 60 Hz cadence while state transitions bypass the cadence. Rate-limited forwarding telemetry reports coalescing counts and queue, socket-send, and total userspace latency percentiles.
 
 The keyboard uses a different Bluetooth controller and address. BlueZ's global SDP registry is enabled only during explicit, isolated pairing windows so the keyboard and trackpad descriptors cannot contaminate each other's host cache entries.
 
@@ -42,7 +43,7 @@ The keyboard uses a different Bluetooth controller and address. BlueZ's global S
 - The proxy forwarded hundreds of native reports to the selected host without affecting keyboard routing.
 - Host control transactions received matching physical responses, including report `0x90` and the macOS selector-based `FF`/`F0` and `FF`/`F1` exchanges. Those captured immutable responses now back local control-plane virtualization.
 - Source-only and single-host tests sustain native `0x31` reports. Allowing both hosts to forward initialization writes to the physical Trackpad suppresses touch reports, confirming that shared vendor state must not be passed through directly.
-- Userspace forwarding is measured in tens of microseconds, but an HCI capture under motion showed controller queuing with roughly 12 ms median and 191 ms p95 source-to-destination delay. Keeping interrupt links force-active targets that radio-layer batching directly.
+- Userspace forwarding is measured in tens of microseconds, but an HCI capture under motion showed controller queuing with roughly 12 ms median and 191 ms p95 source-to-destination delay. Keeping interrupt links force-active reduced total source-receive-to-radio-completion latency to about 23 ms median and 59 ms p95. Allowing an inactive piconet to enter sniff mode or requesting guaranteed controller QoS both made latency substantially worse.
 - A custom PnP SDP record does not override BlueZ's built-in Device ID record. Without an isolated Device ID override, Linux enumerates the proxy as `1D6B:0246`, binds `hid-generic`, and ignores native report `0x31` instead of binding `hid_magicmouse` as `004C:0265`.
 - BlueZ's built-in Device ID is queried again on reconnect, not only pairing. Runtime therefore uses `DeviceID = false`; each identity advertises its own PnP metadata only in its isolated pairing window.
 
