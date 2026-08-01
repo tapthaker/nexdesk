@@ -11,7 +11,7 @@ The proxy is a Bluetooth endpoint, not a radio repeater. It terminates the encry
 - Keep every non-selected host's interrupt channel connected but idle.
 - Send an empty native contact frame to the old and new hosts during every handoff.
 - Send an empty native contact frame when the physical trackpad disconnects.
-- Race physical inbound wake channels against outbound reconnect attempts, preferring a complete inbound pair and cancelling the stale outbound attempt.
+- Race physical inbound wake channels against outbound reconnect attempts and retry backoff, preferring a complete inbound pair and cancelling the stale wait immediately.
 
 ### Control plane
 

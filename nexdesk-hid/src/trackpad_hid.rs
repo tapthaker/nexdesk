@@ -36,6 +36,7 @@ const HOST_ROLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 const HOST_ROLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
 const PHYSICAL_INBOUND_GRACE: Duration = Duration::from_millis(250);
+const PHYSICAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
 const HID_NOT_READY_RESPONSE: [u8; 1] = [0x01];
 
@@ -543,15 +544,21 @@ async fn maintain_physical_trackpad(
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = trackpad_address.to_string();
+    let mut queued_inbound = None;
     loop {
-        let connection = race_physical_connections(
-            local_address,
-            trackpad_address,
-            &mut inbound,
-            connection_gate.clone(),
-            &peer,
-        )
-        .await;
+        let connection = match queued_inbound.take() {
+            Some((control, interrupt)) => Ok((control, interrupt, "inbound")),
+            None => {
+                race_physical_connections(
+                    local_address,
+                    trackpad_address,
+                    &mut inbound,
+                    connection_gate.clone(),
+                    &peer,
+                )
+                .await
+            }
+        };
         match connection {
             Ok((control, interrupt, direction)) => {
                 let session_id = session::next_session_id();
@@ -583,7 +590,31 @@ async fn maintain_physical_trackpad(
         if events.send(SourceEvent::Disconnected).is_err() {
             return;
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        queued_inbound = receive_inbound_during_retry(&mut inbound, &peer).await;
+    }
+}
+
+async fn receive_inbound_during_retry(
+    inbound: &mut mpsc::UnboundedReceiver<InboundSourceChannel>,
+    peer: &str,
+) -> Option<(SeqPacket, SeqPacket)> {
+    let retry = tokio::time::sleep(PHYSICAL_RETRY_BACKOFF);
+    tokio::pin!(retry);
+    loop {
+        match race_inbound_first(receive_inbound_source(inbound, peer), retry.as_mut()).await {
+            ConnectionRace::Inbound(InboundSourceResult::Connected(control, interrupt)) => {
+                println!(
+                    "trackpad-source peer={peer} connection-race winner=inbound loser=retry-backoff-cancelled"
+                );
+                return Some((control, interrupt));
+            }
+            ConnectionRace::Inbound(InboundSourceResult::PairTimedOut) => continue,
+            ConnectionRace::Inbound(InboundSourceResult::ListenerClosed) => {
+                retry.as_mut().await;
+                return None;
+            }
+            ConnectionRace::Outbound(()) => return None,
+        }
     }
 }
 
@@ -1642,6 +1673,19 @@ mod tests {
     async fn physical_connection_race_prefers_ready_inbound_channels() {
         let mut outbound = Box::pin(async { "outbound" });
         let result = race_inbound_first(async { "inbound" }, outbound.as_mut()).await;
+        assert!(matches!(result, ConnectionRace::Inbound("inbound")));
+    }
+
+    #[tokio::test]
+    async fn physical_inbound_preempts_retry_backoff() {
+        let inbound = async {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            "inbound"
+        };
+        let mut retry = Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let result = race_inbound_first(inbound, retry.as_mut()).await;
         assert!(matches!(result, ConnectionRace::Inbound("inbound")));
     }
 
