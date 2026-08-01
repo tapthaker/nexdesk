@@ -485,14 +485,15 @@ async fn receive_inbound_source(
 async fn run_physical_connection(
     control: SeqPacket,
     interrupt: SeqPacket,
-    mut requests: mpsc::Receiver<PhysicalRequest>,
+    requests: mpsc::Receiver<PhysicalRequest>,
     events: &mpsc::UnboundedSender<SourceEvent>,
     peer: &str,
 ) {
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
-    let mut control_ready = true;
+    let control_worker = run_physical_control(control, requests, peer);
+    tokio::pin!(control_worker);
     loop {
         tokio::select! {
             result = interrupt.recv(&mut interrupt_buffer) => match result {
@@ -515,28 +516,32 @@ async fn run_physical_connection(
                     return;
                 }
             },
-            request = requests.recv() => match request {
-                Some(request) => {
-                    if !control_ready {
-                        let _ = request.response.send(Err(
-                            "physical trackpad control channel is not ready".to_owned()
-                        ));
-                        continue;
-                    }
-                    let response = transact_control(&control, &request.packet)
-                        .await
-                        .map_err(|error| format!("{error:#}"));
-                    if let Err(error) = &response {
-                        control_ready = false;
-                        eprintln!(
-                            "trackpad-source peer={peer} channel=control state=not-ready error={error}"
-                        );
-                    }
-                    let _ = request.response.send(response);
-                }
-                None => return,
-            }
+            () = &mut control_worker => return,
         }
+    }
+}
+
+async fn run_physical_control(
+    control: SeqPacket,
+    mut requests: mpsc::Receiver<PhysicalRequest>,
+    peer: &str,
+) {
+    let mut control_ready = true;
+    while let Some(request) = requests.recv().await {
+        if !control_ready {
+            let _ = request.response.send(Err(
+                "physical trackpad control channel is not ready".to_owned()
+            ));
+            continue;
+        }
+        let response = transact_control(&control, &request.packet)
+            .await
+            .map_err(|error| format!("{error:#}"));
+        if let Err(error) = &response {
+            control_ready = false;
+            eprintln!("trackpad-source peer={peer} channel=control state=not-ready error={error}");
+        }
+        let _ = request.response.send(response);
     }
 }
 
