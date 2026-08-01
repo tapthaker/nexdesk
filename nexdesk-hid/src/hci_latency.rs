@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::{diagnostics, hci_monitor};
 
@@ -22,7 +22,6 @@ const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
 const EVT_NUMBER_COMPLETED_PACKETS: u8 = 0x13;
 const CLASSIC_ACL_LINK: u8 = 0x01;
 const HCI_HANDLE_MASK: u16 = 0x0fff;
-const SAMPLE_CHANNEL_CAPACITY: usize = 1024;
 const TELEMETRY_REPORT_INTERVAL: u64 = 256;
 const FORWARDED_REPORT_MAX_AGE: Duration = Duration::from_secs(5);
 const FORWARDED_REPORT_LIMIT: usize = 2048;
@@ -61,8 +60,9 @@ impl ForwardedReportRegistration {
 }
 
 pub struct CompletionMonitor {
-    pub samples: mpsc::Receiver<CompletionSample>,
+    pub samples: mpsc::UnboundedReceiver<CompletionSample>,
     pub forwarded_reports: ForwardedReportRegistration,
+    pub generation: watch::Receiver<u64>,
 }
 
 #[derive(Debug)]
@@ -137,15 +137,14 @@ struct CompletionTracker {
     forwarded_report_count: usize,
     pending_by_handle: BTreeMap<u16, VecDeque<PendingPacket>>,
     stats_by_handle: BTreeMap<u16, LatencyStats>,
-    samples: mpsc::Sender<CompletionSample>,
-    dropped_samples: u64,
+    samples: mpsc::UnboundedSender<CompletionSample>,
 }
 
 impl CompletionTracker {
     fn new(
         adapter: String,
         host_peers: BTreeSet<String>,
-        samples: mpsc::Sender<CompletionSample>,
+        samples: mpsc::UnboundedSender<CompletionSample>,
     ) -> Self {
         Self {
             adapter,
@@ -156,7 +155,6 @@ impl CompletionTracker {
             pending_by_handle: BTreeMap::new(),
             stats_by_handle: BTreeMap::new(),
             samples,
-            dropped_samples: 0,
         }
     }
 
@@ -263,19 +261,7 @@ impl CompletionTracker {
                 ));
                 stats.clear_window();
             }
-            match self.samples.try_send(sample) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(_)) => {
-                    self.dropped_samples += 1;
-                    if self.dropped_samples == 1 || self.dropped_samples.is_multiple_of(256) {
-                        diagnostics::error(format!(
-                            "bluetooth-acl-monitor adapter={} state=sample-dropped cause=detector-channel-full dropped_samples={}",
-                            self.adapter, self.dropped_samples
-                        ));
-                    }
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            }
+            let _ = self.samples.send(sample);
         }
     }
 
@@ -343,8 +329,9 @@ struct AclPacket<'a> {
 }
 
 pub fn start(adapter: &str, host_peers: Vec<String>) -> CompletionMonitor {
-    let (samples_tx, samples_rx) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
+    let (samples_tx, samples_rx) = mpsc::unbounded_channel();
     let (forwarded_tx, forwarded_rx) = mpsc::unbounded_channel();
+    let (generation_tx, generation_rx) = watch::channel(0_u64);
     let adapter = adapter.to_owned();
     let thread_adapter = adapter.clone();
     let initial = open_monitor_socket();
@@ -356,6 +343,7 @@ pub fn start(adapter: &str, host_peers: Vec<String>) -> CompletionMonitor {
                 host_peers.into_iter().collect(),
                 samples_tx,
                 forwarded_rx,
+                generation_tx,
                 initial,
             )
         })
@@ -369,14 +357,16 @@ pub fn start(adapter: &str, host_peers: Vec<String>) -> CompletionMonitor {
         forwarded_reports: ForwardedReportRegistration {
             sender: forwarded_tx,
         },
+        generation: generation_rx,
     }
 }
 
 fn monitor_forever(
     adapter: String,
     host_peers: BTreeSet<String>,
-    samples: mpsc::Sender<CompletionSample>,
+    samples: mpsc::UnboundedSender<CompletionSample>,
     mut forwarded_reports: mpsc::UnboundedReceiver<ForwardedReport>,
+    generation: watch::Sender<u64>,
     mut monitor: io::Result<OwnedFd>,
 ) {
     let index = match adapter_index(&adapter) {
@@ -391,11 +381,13 @@ fn monitor_forever(
     loop {
         match monitor {
             Ok(socket) => {
+                generation.send_modify(|value| *value = value.wrapping_add(1));
+                let current_generation = *generation.borrow();
                 let mut tracker =
                     CompletionTracker::new(adapter.clone(), host_peers.clone(), samples.clone());
                 tracker.seed();
                 diagnostics::event(format!(
-                    "bluetooth-acl-monitor adapter={adapter} state=active source=hci-monitor-channel"
+                    "bluetooth-acl-monitor adapter={adapter} state=active source=hci-monitor-channel generation={current_generation}"
                 ));
                 if let Err(error) =
                     receive_monitor_packets(&socket, index, &mut tracker, &mut forwarded_reports)
@@ -665,8 +657,8 @@ mod tests {
         acl
     }
 
-    fn tracker() -> (CompletionTracker, mpsc::Receiver<CompletionSample>) {
-        let (tx, rx) = mpsc::channel(16);
+    fn tracker() -> (CompletionTracker, mpsc::UnboundedReceiver<CompletionSample>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut tracker = CompletionTracker::new(
             "hci1".to_owned(),
             ["68:5E:DD:55:7F:56".to_owned()].into_iter().collect(),

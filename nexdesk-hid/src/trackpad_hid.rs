@@ -40,6 +40,9 @@ const PHYSICAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
 const BACKLOG_EVIDENCE_HELPER: &str = "/usr/local/libexec/nexdesk-capture-backlog-evidence";
 const BACKLOG_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const COMPLETION_MONITOR_START_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_NATIVE_REPORTS_IN_FLIGHT: usize = 5;
+const FLOW_LOG_INTERVAL: u64 = 256;
 const HID_NOT_READY_RESPONSE: [u8; 1] = [0x01];
 
 pub struct ServerOptions {
@@ -281,6 +284,129 @@ impl RoutedPacket {
             measure_completion: false,
         }
     }
+
+    fn is_native(&self) -> bool {
+        self.bytes.starts_with(&[0xa1, 0x31])
+    }
+
+    fn is_contact_release(&self) -> bool {
+        self.is_native() && self.bytes.len() == TRACKPAD_RELEASE_PACKET.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReportFlowMetrics {
+    in_flight: usize,
+    has_pending_release: bool,
+    has_latest: bool,
+    deferred: u64,
+    superseded: u64,
+}
+
+enum ReportFlowAction {
+    Send(RoutedPacket),
+    Hold {
+        metrics: ReportFlowMetrics,
+        should_log: bool,
+    },
+}
+
+struct CompletionFlowAction {
+    packet: Option<RoutedPacket>,
+    resumed: bool,
+    metrics: ReportFlowMetrics,
+}
+
+struct NativeReportFlow {
+    maximum_in_flight: usize,
+    in_flight: usize,
+    pending_release: Option<RoutedPacket>,
+    latest: Option<RoutedPacket>,
+    deferred: u64,
+    superseded: u64,
+    congested: bool,
+}
+
+impl NativeReportFlow {
+    fn new(maximum_in_flight: usize) -> Self {
+        assert!(maximum_in_flight > 0);
+        Self {
+            maximum_in_flight,
+            in_flight: 0,
+            pending_release: None,
+            latest: None,
+            deferred: 0,
+            superseded: 0,
+            congested: false,
+        }
+    }
+
+    fn offer(&mut self, packet: RoutedPacket) -> ReportFlowAction {
+        if self.in_flight < self.maximum_in_flight {
+            self.in_flight += 1;
+            return ReportFlowAction::Send(packet);
+        }
+
+        self.deferred += 1;
+        self.congested = true;
+        if packet.is_contact_release() {
+            self.superseded += u64::from(self.pending_release.take().is_some());
+            self.superseded += u64::from(self.latest.take().is_some());
+            self.pending_release = Some(packet);
+        } else {
+            self.superseded += u64::from(self.latest.replace(packet).is_some());
+        }
+        ReportFlowAction::Hold {
+            metrics: self.metrics(),
+            should_log: self.deferred == 1 || self.deferred.is_multiple_of(FLOW_LOG_INTERVAL),
+        }
+    }
+
+    fn complete(&mut self) -> CompletionFlowAction {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        let packet = self.pending_release.take().or_else(|| self.latest.take());
+        if packet.is_some() {
+            self.in_flight += 1;
+        }
+        let resumed = self.congested && packet.is_none();
+        if resumed {
+            self.congested = false;
+        }
+        CompletionFlowAction {
+            packet,
+            resumed,
+            metrics: self.metrics(),
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_release = None;
+        self.latest = None;
+        self.congested = false;
+    }
+
+    fn reset(&mut self) {
+        self.in_flight = 0;
+        self.pending_release = None;
+        self.latest = None;
+        self.congested = false;
+    }
+
+    fn metrics(&self) -> ReportFlowMetrics {
+        ReportFlowMetrics {
+            in_flight: self.in_flight,
+            has_pending_release: self.pending_release.is_some(),
+            has_latest: self.latest.is_some(),
+            deferred: self.deferred,
+            superseded: self.superseded,
+        }
+    }
+}
+
+impl Default for NativeReportFlow {
+    fn default() -> Self {
+        Self::new(MAX_NATIVE_REPORTS_IN_FLIGHT)
+    }
 }
 
 #[derive(Debug)]
@@ -376,11 +502,6 @@ enum PeerEvent {
     },
 }
 
-enum HostSessionEnd {
-    Channel(&'static str, ChannelExit),
-    BacklogRecovery,
-}
-
 struct OutboundHostOptions {
     adapter: bluer::Adapter,
     adapter_name: String,
@@ -388,7 +509,6 @@ struct OutboundHostOptions {
     remote_address: Address,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     source_rx: watch::Receiver<Option<PhysicalSender>>,
-    recovery_rx: watch::Receiver<u64>,
     forwarded_reports: crate::hci_latency::ForwardedReportRegistration,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 }
@@ -402,8 +522,34 @@ async fn serve_routing_loop(
     options: RoutingOptions,
     acl_completion_monitor: crate::hci_latency::CompletionMonitor,
 ) -> Result<()> {
-    let mut acl_completion_rx = acl_completion_monitor.samples;
-    let forwarded_reports = acl_completion_monitor.forwarded_reports;
+    let crate::hci_latency::CompletionMonitor {
+        samples: mut acl_completion_rx,
+        forwarded_reports,
+        generation: mut completion_monitor_generation_rx,
+    } = acl_completion_monitor;
+    let initial_monitor_generation = *completion_monitor_generation_rx.borrow_and_update();
+    let mut completion_monitor_generation_open = true;
+    let mut report_flow_enabled = initial_monitor_generation == 1;
+    if initial_monitor_generation == 0 {
+        match tokio::time::timeout(
+            COMPLETION_MONITOR_START_TIMEOUT,
+            completion_monitor_generation_rx.changed(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {
+                let generation = *completion_monitor_generation_rx.borrow_and_update();
+                report_flow_enabled = generation == 1;
+            }
+            Ok(Err(_)) => completion_monitor_generation_open = false,
+            Err(_) => completion_monitor_generation_open = false,
+        }
+    }
+    if !report_flow_enabled {
+        crate::diagnostics::error(
+            "trackpad-flow state=disabled action=native-passthrough cause=completion-monitor-startup-unavailable"
+        );
+    }
     let destinations = destination_map(&options.destinations)?;
     let remote_addresses = destinations
         .values()
@@ -422,11 +568,11 @@ async fn serve_routing_loop(
     let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
-    let mut host_recoveries = BTreeMap::new();
+    let mut report_flows = destinations
+        .values()
+        .map(|peer| (peer.clone(), NativeReportFlow::default()))
+        .collect::<BTreeMap<_, _>>();
     for remote_address in remote_addresses {
-        let peer = remote_address.to_string();
-        let (recovery_tx, recovery_rx) = watch::channel(0_u64);
-        host_recoveries.insert(peer, recovery_tx);
         tokio::spawn(maintain_outbound_host(OutboundHostOptions {
             adapter: adapter.clone(),
             adapter_name: adapter_name.to_owned(),
@@ -434,7 +580,6 @@ async fn serve_routing_loop(
             remote_address,
             peer_events: peer_event_tx.clone(),
             source_rx: source_rx.clone(),
-            recovery_rx,
             forwarded_reports: forwarded_reports.clone(),
             connection_gate: connection_gate.clone(),
         }));
@@ -482,7 +627,12 @@ async fn serve_routing_loop(
                     let id = session::next_session_id();
                     println!("trackpad-hid peer={peer} session={id} channel=interrupt direction=inbound state=connected");
                     let (packet_tx, packet_rx) = mpsc::unbounded_channel();
-                    peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
+                    if peers
+                        .insert(peer.clone(), PeerChannel { id, packets: packet_tx })
+                        .is_none()
+                    {
+                        report_flows.entry(peer.clone()).or_default().reset();
+                    }
                     let disconnected_tx = peer_event_tx.clone();
                     let registrations = forwarded_reports.clone();
                     tokio::spawn(async move {
@@ -501,11 +651,17 @@ async fn serve_routing_loop(
             }
             event = peer_event_rx.recv() => match event {
                 Some(PeerEvent::Connected { address, id, packets }) => {
-                    peers.insert(address, PeerChannel { id, packets });
+                    if peers
+                        .insert(address.clone(), PeerChannel { id, packets })
+                        .is_none()
+                    {
+                        report_flows.entry(address).or_default().reset();
+                    }
                 }
                 Some(PeerEvent::Disconnected { address, id }) => {
                     if peers.get(&address).is_some_and(|peer| peer.id == id) {
                         peers.remove(&address);
+                        report_flows.entry(address).or_default().reset();
                     }
                 }
                 None => bail!("trackpad host connection manager stopped unexpectedly"),
@@ -513,11 +669,18 @@ async fn serve_routing_loop(
             event = source_event_rx.recv() => match event {
                 Some(SourceEvent::Packet(packet)) => {
                     if let Some(address) = destinations.get(&selected) {
-                        dispatch_packet(&mut peers, address, packet, "native-report");
+                        dispatch_source_packet(
+                            &mut peers,
+                            &mut report_flows,
+                            address,
+                            packet,
+                            report_flow_enabled,
+                        );
                     }
                 }
                 Some(SourceEvent::Disconnected) => {
                     if let Some(address) = destinations.get(&selected) {
+                        report_flows.entry(address.clone()).or_default().clear_pending();
                         dispatch_packet(
                             &mut peers,
                             address,
@@ -528,9 +691,50 @@ async fn serve_routing_loop(
                 }
                 None => bail!("physical trackpad connection manager stopped unexpectedly"),
             },
+            generation = completion_monitor_generation_rx.changed(), if completion_monitor_generation_open => {
+                match generation {
+                    Ok(()) => {
+                        let completion_monitor_generation =
+                            *completion_monitor_generation_rx.borrow_and_update();
+                        for flow in report_flows.values_mut() {
+                            flow.reset();
+                        }
+                        backlog_detector = crate::backlog::Detector::new(backlog_clock.elapsed());
+                        if completion_monitor_generation > 1 {
+                            report_flow_enabled = false;
+                            crate::diagnostics::error(format!(
+                                "trackpad-flow state=disabled action=native-passthrough cause=completion-monitor-restarted generation={completion_monitor_generation}"
+                            ));
+                            if let Some(address) = destinations.get(&selected) {
+                                dispatch_packet(
+                                    &mut peers,
+                                    address,
+                                    RoutedPacket::synthetic(TRACKPAD_RELEASE_PACKET.to_vec()),
+                                    "completion-monitor-reset",
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        completion_monitor_generation_open = false;
+                        report_flow_enabled = false;
+                        for flow in report_flows.values_mut() {
+                            flow.reset();
+                        }
+                        crate::diagnostics::error(
+                            "trackpad-flow state=disabled action=native-passthrough cause=completion-monitor-stopped"
+                        );
+                    }
+                }
+            }
             sample = acl_completion_rx.recv(), if acl_completion_monitor_open => {
                 match sample {
                     Some(sample) => {
+                        complete_source_packet(
+                            &mut peers,
+                            &mut report_flows,
+                            &sample.peer,
+                        );
                         if let Some(selected_peer) = destinations.get(&selected) {
                             if let Some(assessment) = backlog_detector.observe(
                                 &sample,
@@ -543,8 +747,12 @@ async fn serve_routing_loop(
                     }
                     None => {
                         acl_completion_monitor_open = false;
+                        report_flow_enabled = false;
+                        for flow in report_flows.values_mut() {
+                            flow.reset();
+                        }
                         crate::diagnostics::error(
-                            "bluetooth-acl-monitor state=stopped cause=sample-channel-closed"
+                            "bluetooth-acl-monitor state=stopped cause=sample-channel-closed action=native-passthrough"
                         );
                     }
                 }
@@ -553,6 +761,7 @@ async fn serve_routing_loop(
                 match read_route_state(&options.route_state) {
                     Ok(label) if label != selected && destinations.contains_key(&label) => {
                         if let Some(address) = destinations.get(&selected) {
+                            report_flows.entry(address.clone()).or_default().clear_pending();
                             dispatch_packet(
                                 &mut peers,
                                 address,
@@ -562,6 +771,7 @@ async fn serve_routing_loop(
                         }
                         selected = label;
                         if let Some(address) = destinations.get(&selected) {
+                            report_flows.entry(address.clone()).or_default().clear_pending();
                             dispatch_packet(
                                 &mut peers,
                                 address,
@@ -1065,7 +1275,6 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
         remote_address,
         peer_events,
         source_rx,
-        mut recovery_rx,
         forwarded_reports,
         connection_gate,
     } = options;
@@ -1080,21 +1289,10 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
         }
     };
     loop {
-        match recovery_rx.has_changed() {
-            Ok(true) => {
-                let _ = *recovery_rx.borrow_and_update();
-                disconnect_backlogged_host(&device, &peer).await;
-                tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
-            }
-            Ok(false) => {}
-            Err(_) => return,
-        }
-
         let connection = {
             let _guard = connection_gate.lock().await;
             connect_hid_peer(local_address, remote_address, None).await
         };
-        let mut recovered = false;
         match connection {
             Ok((control, interrupt)) => {
                 let snapshot = match wait_for_central_host_role(&adapter_name, &peer).await {
@@ -1135,8 +1333,14 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
                     return;
                 }
                 println!("trackpad-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=connected");
-                let session_end = tokio::select! {
-                    exit = handle_host_control(control, peer.clone(), source_rx.clone(), id, "outbound") => HostSessionEnd::Channel("control", exit),
+                let (trigger_channel, exit) = tokio::select! {
+                    exit = handle_host_control(
+                        control,
+                        peer.clone(),
+                        source_rx.clone(),
+                        id,
+                        "outbound",
+                    ) => ("control", exit),
                     exit = handle_routed_interrupt(
                         interrupt,
                         peer.clone(),
@@ -1144,20 +1348,7 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
                         forwarded_reports.clone(),
                         id,
                         "outbound",
-                    ) => HostSessionEnd::Channel("interrupt", exit),
-                    result = recovery_rx.changed() => {
-                        if result.is_err() {
-                            return;
-                        }
-                        HostSessionEnd::BacklogRecovery
-                    }
-                };
-                let (trigger_channel, exit) = match session_end {
-                    HostSessionEnd::Channel(channel, exit) => (channel, exit),
-                    HostSessionEnd::BacklogRecovery => {
-                        recovered = true;
-                        ("recovery", ChannelExit::normal("hci-backlog-recovery"))
-                    }
+                    ) => ("interrupt", exit),
                 };
                 session::log_paired_disconnect(
                     "trackpad-hid",
@@ -1172,10 +1363,6 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
                     address: peer.clone(),
                     id,
                 });
-                if recovered {
-                    disconnect_backlogged_host(&device, &peer).await;
-                    tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
-                }
             }
             Err(error) => {
                 crate::diagnostics::error(format!(
@@ -1183,33 +1370,7 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
                 ));
             }
         }
-        if recovered {
-            continue;
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            result = recovery_rx.changed() => {
-                if result.is_err() {
-                    return;
-                }
-                disconnect_backlogged_host(&device, &peer).await;
-                tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
-            }
-        }
-    }
-}
-
-async fn disconnect_backlogged_host(device: &bluer::Device, peer: &str) {
-    crate::diagnostics::event(format!(
-        "trackpad-backlog peer={peer} state=recovery-started action=targeted-acl-disconnect"
-    ));
-    match device.disconnect().await {
-        Ok(()) => crate::diagnostics::event(format!(
-            "trackpad-backlog peer={peer} state=acl-disconnected action=immediate-reconnect"
-        )),
-        Err(error) => crate::diagnostics::error(format!(
-            "trackpad-backlog peer={peer} state=acl-disconnect-failed action=immediate-reconnect error={error:?}"
-        )),
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
@@ -1631,22 +1792,92 @@ fn force_active_link(socket: &SeqPacket, peer: &str, channel: &str) {
     }
 }
 
+fn dispatch_source_packet(
+    peers: &mut BTreeMap<String, PeerChannel>,
+    report_flows: &mut BTreeMap<String, NativeReportFlow>,
+    address: &str,
+    packet: RoutedPacket,
+    flow_enabled: bool,
+) {
+    if !packet.is_native() || !flow_enabled {
+        dispatch_packet(peers, address, packet, "source-report");
+        return;
+    }
+    if !peers.contains_key(address) {
+        report_flows.entry(address.to_owned()).or_default().reset();
+        dispatch_packet(peers, address, packet, "native-report");
+        return;
+    }
+
+    let action = report_flows
+        .entry(address.to_owned())
+        .or_default()
+        .offer(packet);
+    match action {
+        ReportFlowAction::Send(packet) => {
+            if !dispatch_packet(peers, address, packet, "native-report") {
+                report_flows.entry(address.to_owned()).or_default().reset();
+            }
+        }
+        ReportFlowAction::Hold {
+            metrics,
+            should_log,
+        } => {
+            if should_log {
+                log_report_flow(address, "congested", "retain-latest", metrics);
+            }
+        }
+    }
+}
+
+fn complete_source_packet(
+    peers: &mut BTreeMap<String, PeerChannel>,
+    report_flows: &mut BTreeMap<String, NativeReportFlow>,
+    address: &str,
+) {
+    let Some(flow) = report_flows.get_mut(address) else {
+        return;
+    };
+    let completion = flow.complete();
+    if completion.resumed {
+        log_report_flow(address, "drained", "native-forwarding", completion.metrics);
+    }
+    if let Some(packet) = completion.packet {
+        if !dispatch_packet(peers, address, packet, "completion-credit") {
+            report_flows.entry(address.to_owned()).or_default().reset();
+        }
+    }
+}
+
+fn log_report_flow(peer: &str, state: &str, action: &str, metrics: ReportFlowMetrics) {
+    crate::diagnostics::event(format!(
+        "trackpad-flow peer={peer} state={state} action={action} in_flight={} pending_release={} latest={} deferred={} superseded={}",
+        metrics.in_flight,
+        metrics.has_pending_release,
+        metrics.has_latest,
+        metrics.deferred,
+        metrics.superseded,
+    ));
+}
+
 fn dispatch_packet(
     peers: &mut BTreeMap<String, PeerChannel>,
     address: &str,
     packet: RoutedPacket,
     source: &str,
-) {
+) -> bool {
     let Some(peer) = peers.get(address) else {
         eprintln!("trackpad-route destination={address} source={source} state=unavailable");
-        return;
+        return false;
     };
     if peer.packets.send(packet).is_err() {
         peers.remove(address);
         crate::diagnostics::error(format!(
             "trackpad-route destination={address} source={source} state=disconnected cause=routing-queue-closed"
         ));
+        return false;
     }
+    true
 }
 
 fn set_device_class(adapter: &str) -> Result<()> {
@@ -1946,6 +2177,132 @@ mod tests {
         let result =
             race_inbound_first(std::future::pending::<&'static str>(), outbound.as_mut()).await;
         assert!(matches!(result, ConnectionRace::Outbound("outbound")));
+    }
+
+    fn native_test_packet(marker: u8) -> RoutedPacket {
+        let mut bytes = vec![0xa1, 0x31, marker, 0, 0];
+        bytes.extend_from_slice(&[0; 9]);
+        RoutedPacket::source(bytes)
+    }
+
+    fn sent_packet(action: ReportFlowAction) -> RoutedPacket {
+        let ReportFlowAction::Send(packet) = action else {
+            panic!("expected report to be admitted");
+        };
+        packet
+    }
+
+    #[test]
+    fn native_report_flow_bounds_in_flight_and_keeps_latest_state() {
+        let mut flow = NativeReportFlow::new(2);
+        assert_eq!(sent_packet(flow.offer(native_test_packet(1))).bytes[2], 1);
+        assert_eq!(sent_packet(flow.offer(native_test_packet(2))).bytes[2], 2);
+
+        let ReportFlowAction::Hold { metrics, .. } = flow.offer(native_test_packet(3)) else {
+            panic!("expected a held report");
+        };
+        assert_eq!(metrics.in_flight, 2);
+        assert!(metrics.has_latest);
+        assert_eq!(metrics.deferred, 1);
+        assert_eq!(metrics.superseded, 0);
+
+        let ReportFlowAction::Hold { metrics, .. } = flow.offer(native_test_packet(4)) else {
+            panic!("expected a superseding report");
+        };
+        assert_eq!(metrics.superseded, 1);
+
+        let completion = flow.complete();
+        assert_eq!(completion.packet.unwrap().bytes[2], 4);
+        assert_eq!(completion.metrics.in_flight, 2);
+        let completion = flow.complete();
+        assert!(completion.packet.is_none());
+        assert!(completion.resumed);
+        assert_eq!(completion.metrics.in_flight, 1);
+    }
+
+    #[test]
+    fn native_report_flow_preserves_release_before_a_new_contact_epoch() {
+        let mut flow = NativeReportFlow::new(1);
+        let _ = sent_packet(flow.offer(native_test_packet(1)));
+        assert!(matches!(
+            flow.offer(native_test_packet(2)),
+            ReportFlowAction::Hold { .. }
+        ));
+        assert!(matches!(
+            flow.offer(RoutedPacket::source(TRACKPAD_RELEASE_PACKET.to_vec())),
+            ReportFlowAction::Hold { .. }
+        ));
+        assert!(matches!(
+            flow.offer(native_test_packet(3)),
+            ReportFlowAction::Hold { .. }
+        ));
+
+        let release = flow.complete().packet.unwrap();
+        assert_eq!(release.bytes, TRACKPAD_RELEASE_PACKET);
+        let new_contact = flow.complete().packet.unwrap();
+        assert_eq!(new_contact.bytes[2], 3);
+        assert!(flow.complete().packet.is_none());
+    }
+
+    #[test]
+    fn routed_native_reports_wait_for_completion_credit() {
+        let peer = "68:5E:DD:55:7F:56".to_owned();
+        let (packets, mut received) = mpsc::unbounded_channel();
+        let mut peers = [(peer.clone(), PeerChannel { id: 1, packets })]
+            .into_iter()
+            .collect();
+        let mut flows = [(peer.clone(), NativeReportFlow::new(1))]
+            .into_iter()
+            .collect();
+
+        dispatch_source_packet(&mut peers, &mut flows, &peer, native_test_packet(1), true);
+        dispatch_source_packet(&mut peers, &mut flows, &peer, native_test_packet(2), true);
+        assert_eq!(received.try_recv().unwrap().bytes[2], 1);
+        assert!(received.try_recv().is_err());
+
+        complete_source_packet(&mut peers, &mut flows, &peer);
+        assert_eq!(received.try_recv().unwrap().bytes[2], 2);
+    }
+
+    #[test]
+    fn native_passthrough_remains_available_without_completion_monitor() {
+        let peer = "68:5E:DD:55:7F:56".to_owned();
+        let (packets, mut received) = mpsc::unbounded_channel();
+        let mut peers = [(peer.clone(), PeerChannel { id: 1, packets })]
+            .into_iter()
+            .collect();
+        let mut flows = [(peer.clone(), NativeReportFlow::new(1))]
+            .into_iter()
+            .collect();
+
+        for marker in [1, 2] {
+            dispatch_source_packet(
+                &mut peers,
+                &mut flows,
+                &peer,
+                native_test_packet(marker),
+                false,
+            );
+        }
+        assert_eq!(received.try_recv().unwrap().bytes[2], 1);
+        assert_eq!(received.try_recv().unwrap().bytes[2], 2);
+    }
+
+    #[test]
+    fn native_report_flow_clear_and_reset_never_release_extra_credits() {
+        let mut flow = NativeReportFlow::new(1);
+        let _ = sent_packet(flow.offer(native_test_packet(1)));
+        let _ = flow.offer(native_test_packet(2));
+        flow.clear_pending();
+        assert!(flow.complete().packet.is_none());
+        assert_eq!(flow.metrics().in_flight, 0);
+        assert!(flow.complete().packet.is_none());
+        assert_eq!(flow.metrics().in_flight, 0);
+
+        let _ = sent_packet(flow.offer(native_test_packet(3)));
+        flow.reset();
+        assert_eq!(flow.metrics().in_flight, 0);
+        assert!(!flow.metrics().has_latest);
     }
 
     #[test]
