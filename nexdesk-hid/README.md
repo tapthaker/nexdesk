@@ -89,6 +89,27 @@ The persistent trackpad route uses the UB500 `6C:4C:BC:B5:44:FE`, physical A1535
 
 See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/data-plane invariants, unresolved protocol questions, and acceptance gates.
 
+## Stability diagnostics
+
+Each routing process passively monitors its adapter's filtered raw HCI event stream. Connection establishment, authentication, encryption, role and power-mode changes, controller errors, and every HCI Disconnect Complete event are logged with the permanent peer address and exact Bluetooth status/reason code. Existing links are seeded from the kernel connection list when a service starts, so a later disconnect remains attributable even when the ACL predates the process.
+
+The Pi's journal lives in RAM, so lifecycle events are also flushed to bounded persistent files:
+
+```text
+/var/lib/nexdesk-hid/keyboard-events.log
+/var/lib/nexdesk-hid/trackpad-events.log
+```
+
+A file rotates at 8 MiB on process startup and retains three archives. Inspect disconnects and controller failures with:
+
+```bash
+sudo grep -hE 'state=(disconnected|connect-failed|hardware-error|data-buffer-overflow)' \
+  /var/lib/nexdesk-hid/*-events.log*
+sudo journalctl -u nexdesk-hid.service -u nexdesk-trackpad.service -g 'bluetooth-link|bluetooth-controller'
+```
+
+The persistent logs intentionally contain only lifecycle diagnostics, not native HID report payloads or keystrokes.
+
 ## Commands
 
 Run the switch directly:

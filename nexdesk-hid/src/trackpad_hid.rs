@@ -66,6 +66,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .await
         .wrap_err("failed to connect to BlueZ")?;
     let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
+    crate::hci_monitor::start(&adapter_name);
     let adapter = session
         .adapter(&adapter_name)
         .wrap_err_with(|| format!("Bluetooth adapter {adapter_name:?} is unavailable"))?;

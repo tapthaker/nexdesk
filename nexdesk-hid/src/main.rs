@@ -1,4 +1,6 @@
 mod bluetooth_hid;
+mod diagnostics;
+mod hci_monitor;
 mod hid;
 mod input;
 mod routing;
@@ -136,7 +138,15 @@ enum Command {
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    match Cli::parse().command {
+    let command = Cli::parse().command;
+    match &command {
+        Command::Route { .. } | Command::HidServer { .. } => diagnostics::init("keyboard"),
+        Command::TrackpadRoute { .. } | Command::TrackpadServer { .. } => {
+            diagnostics::init("trackpad")
+        }
+        Command::InputMonitor { .. } => {}
+    }
+    match command {
         Command::Route {
             adapter,
             alias,
