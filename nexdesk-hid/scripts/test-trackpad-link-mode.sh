@@ -22,6 +22,9 @@ printf '%s\n' "$*" >>"$FAKE_HCICONFIG_LOG"
 if [[ $# -eq 2 && $2 == lm ]]; then
     printf 'hci1:\tType: Primary  Bus: USB\n\tLink mode: %s \n' \
         "${FAKE_LINK_MODE:-ACCEPT CENTRAL}"
+elif [[ $# -eq 2 && $2 == lp ]]; then
+    printf 'hci1:\tType: Primary  Bus: USB\n\tLink policy: %s \n' \
+        "${FAKE_LINK_POLICY:-HOLD SNIFF PARK}"
 fi
 EOF
 chmod 0755 "$TMP_DIR/hciconfig"
@@ -32,10 +35,12 @@ export FAKE_HCICONFIG_LOG=$TMP_DIR/hciconfig.log
 output=$(
     "$HELPER" 6c:4c:bc:b5:44:fe </dev/null
 )
-[[ $output == *"adapter=hci1 address=6C:4C:BC:B5:44:FE mode=CENTRAL,ACCEPT"* ]]
+[[ $output == *"adapter=hci1 address=6C:4C:BC:B5:44:FE mode=CENTRAL,ACCEPT policy=HOLD,SNIFF,PARK"* ]]
 printf '%s\n' \
     "hci1 lm CENTRAL,ACCEPT" \
-    "hci1 lm" >"$TMP_DIR/expected.log"
+    "hci1 lp HOLD,SNIFF,PARK" \
+    "hci1 lm" \
+    "hci1 lp" >"$TMP_DIR/expected.log"
 cmp "$TMP_DIR/expected.log" "$FAKE_HCICONFIG_LOG"
 
 if "$HELPER" 00:00:00:00:00:00 >"$TMP_DIR/not-found.out" 2>"$TMP_DIR/not-found.err"; then
@@ -50,6 +55,15 @@ if "$HELPER" 6C:4C:BC:B5:44:FE >"$TMP_DIR/bad-mode.out" 2>"$TMP_DIR/bad-mode.err
     exit 1
 fi
 grep -Fq "failed to verify CENTRAL,ACCEPT link mode on hci1" "$TMP_DIR/bad-mode.err"
+unset FAKE_LINK_MODE
+
+export FAKE_LINK_POLICY="RSWITCH HOLD SNIFF PARK"
+if "$HELPER" 6C:4C:BC:B5:44:FE >"$TMP_DIR/bad-policy.out" 2>"$TMP_DIR/bad-policy.err"; then
+    echo "role-switching policy unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -Fq "failed to disable role switching on hci1" "$TMP_DIR/bad-policy.err"
+unset FAKE_LINK_POLICY
 
 if "$HELPER" invalid >"$TMP_DIR/invalid.out" 2>"$TMP_DIR/invalid.err"; then
     echo "invalid address unexpectedly succeeded" >&2

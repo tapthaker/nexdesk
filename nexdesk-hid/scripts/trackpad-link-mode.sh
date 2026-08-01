@@ -33,6 +33,8 @@ if [[ -z $adapter_name ]]; then
 fi
 
 "$HCICONFIG" "$adapter_name" lm CENTRAL,ACCEPT
+"$HCICONFIG" "$adapter_name" lp HOLD,SNIFF,PARK
+
 link_mode=$("$HCICONFIG" "$adapter_name" lm)
 if [[ $link_mode != *CENTRAL* || $link_mode != *ACCEPT* ]]; then
     echo "failed to verify CENTRAL,ACCEPT link mode on $adapter_name" >&2
@@ -40,5 +42,12 @@ if [[ $link_mode != *CENTRAL* || $link_mode != *ACCEPT* ]]; then
     exit 1
 fi
 
-printf 'trackpad-link-mode adapter=%s address=%s mode=CENTRAL,ACCEPT\n' \
+link_policy=$("$HCICONFIG" "$adapter_name" lp)
+if [[ $link_policy == *RSWITCH* ]]; then
+    echo "failed to disable role switching on $adapter_name" >&2
+    printf '%s\n' "$link_policy" >&2
+    exit 1
+fi
+
+printf 'trackpad-link-mode adapter=%s address=%s mode=CENTRAL,ACCEPT policy=HOLD,SNIFF,PARK\n' \
     "$adapter_name" "${adapter_address^^}"
