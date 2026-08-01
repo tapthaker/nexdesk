@@ -32,7 +32,7 @@ Physical Magic Trackpad -> control broker -> Omarchy control channel
 Physical Magic Trackpad -> selected-only data router -> active host
 ```
 
-Every host control handler submits requests to one serialized physical-control broker. Interrupt reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`.
+Host control handlers virtualize mutable Apple feature writes and known immutable capability reads. Selector state is kept per host, so macOS and Linux cannot overwrite the physical Trackpad's shared vendor state. Unknown read-only requests may use the serialized physical-control broker. The physical interrupt reader runs independently of control transactions, and reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`.
 
 The keyboard uses a different Bluetooth controller and address. BlueZ's global SDP registry is enabled only during explicit, isolated pairing windows so the keyboard and trackpad descriptors cannot contaminate each other's host cache entries.
 
@@ -40,7 +40,8 @@ The keyboard uses a different Bluetooth controller and address. BlueZ's global S
 
 - Direct L2CAP capture preserves native report `0x31`; observed frames were 14 to 23 bytes during touch activity.
 - The proxy forwarded hundreds of native reports to the selected host without affecting keyboard routing.
-- Host control transactions received matching physical responses, including report `0x90` and the macOS `FF 90`/`F0` exchange.
+- Host control transactions received matching physical responses, including report `0x90` and the macOS selector-based `FF`/`F0` and `FF`/`F1` exchanges. Those captured immutable responses now back local control-plane virtualization.
+- Source-only and single-host tests sustain native `0x31` reports. Allowing both hosts to forward initialization writes to the physical Trackpad suppresses touch reports, confirming that shared vendor state must not be passed through directly.
 - A custom PnP SDP record does not override BlueZ's built-in Device ID record. Without an isolated Device ID override, Linux enumerates the proxy as `1D6B:0246`, binds `hid-generic`, and ignores native report `0x31` instead of binding `hid_magicmouse` as `004C:0265`.
 - BlueZ's built-in Device ID is queried again on reconnect, not only pairing. Runtime therefore uses `DeviceID = false`; each identity advertises its own PnP metadata only in its isolated pairing window.
 

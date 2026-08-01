@@ -664,12 +664,82 @@ async fn connect_hid_peer(
     Ok((control, interrupt))
 }
 
+#[derive(Default)]
+struct VirtualControlState {
+    selector: Option<u8>,
+}
+
+fn virtual_control_response(packet: &[u8], state: &mut VirtualControlState) -> Option<Vec<u8>> {
+    if matches!(packet.first(), Some(0x70 | 0x71)) {
+        return Some(vec![0x00]);
+    }
+    if packet.first().is_some_and(|header| header >> 4 == 0x05) {
+        if let [0x53, 0xff, selector] = packet {
+            state.selector = Some(*selector);
+        }
+        return Some(vec![0x00]);
+    }
+    match packet {
+        [0x41, 0x90] => Some(vec![0xa1, 0x90, 0x00, 0x64]),
+        [0x41, 0xf0] if state.selector == Some(0x90) => Some(vec![0xa1, 0xf0, 0x90, 0x00, 0x64]),
+        [0x43, 0x4a] => Some(vec![0xa3, 0x4a, 0x01, 0x01]),
+        [0x43, 0xf0] => virtual_f0_response(state.selector),
+        [0x43, 0xf1] => virtual_f1_response(state.selector),
+        _ => None,
+    }
+}
+
+fn virtual_f0_response(selector: Option<u8>) -> Option<Vec<u8>> {
+    let payload: &[u8] = match selector? {
+        0x14 => &[0x14, 0x21],
+        0x34 => &[
+            0x34, 0x03, 0x18, 0x03, 0x00, 0x81, 0x2a, 0x90, 0x96, 0x9a, 0x00, 0x25, 0x94, 0x4d,
+            0x61, 0x67, 0x69, 0x63, 0x20, 0x54, 0x72, 0x61, 0x63, 0x6b, 0x70, 0x61, 0x64, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+        0xb8 => &[0xb8, 0x48, 0x00],
+        0xbb => &[
+            0xbb, 0x01, 0x00, 0x71, 0x08, 0x20, 0x00, 0x15, 0x05, 0x30, 0x00, 0x18, 0x03,
+        ],
+        0xbc => &[0xbc, 0x02, 0x00],
+        0xc5 => &[0xc5, 0x03],
+        0xe0 => &[0xe0, 0x00, 0x00, 0x00, 0x00],
+        _ => return None,
+    };
+    let mut response = vec![0xa3, 0xf0];
+    response.extend_from_slice(payload);
+    Some(response)
+}
+
+fn virtual_f1_response(selector: Option<u8>) -> Option<Vec<u8>> {
+    let payload: &[u8] = match selector? {
+        0x00 => &[0x00, 0x01],
+        0x01 => &[0x01, 0xdb, 0x00, 0x4b, 0x00],
+        0xdb => &[
+            0xdb, 0x01, 0x02, 0x00, 0xd1, 0x81, 0x0f, 0x00, 0xd3, 0x01, 0x16, 0x1e, 0x05, 0x15,
+            0x00, 0x14, 0x1e, 0x62, 0x05, 0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0xd0, 0x02, 0x01,
+            0x00, 0x14, 0x01, 0x00, 0x1e, 0x00, 0x02, 0x14, 0x02, 0x01, 0x0e, 0x02, 0x00, 0x07,
+            0x00, 0xa1, 0x00, 0x00, 0x05, 0x00, 0xfe, 0x01, 0x11, 0x00, 0xd9, 0xf0, 0x3c, 0x00,
+            0x00, 0x20, 0x2b, 0x00, 0x00, 0x44, 0xe3, 0x52, 0xff, 0xbd, 0x1e, 0xe4, 0x26, 0x05,
+            0x00, 0x7f, 0x00, 0x00, 0x00, 0x00,
+        ],
+        _ => return None,
+    };
+    let mut response = vec![0xa3, 0xf1];
+    response.extend_from_slice(payload);
+    Some(response)
+}
+
 async fn handle_host_control(
     socket: SeqPacket,
     peer: String,
     source_rx: watch::Receiver<Option<PhysicalSender>>,
 ) {
     let mut buffer = [0_u8; 512];
+    let mut virtual_state = VirtualControlState::default();
     loop {
         let length = match socket.recv(&mut buffer).await {
             Ok(0) => break,
@@ -681,8 +751,13 @@ async fn handle_host_control(
         };
         let packet = buffer[..length].to_vec();
         println!("trackpad-hid peer={peer} channel=control received={packet:02x?}");
-        if matches!(packet.first(), Some(0x70 | 0x71)) {
-            let _ = socket.send(&[0x00]).await;
+        if let Some(response) = virtual_control_response(&packet, &mut virtual_state) {
+            println!(
+                "trackpad-hid peer={peer} channel=control policy=virtual response={response:02x?}"
+            );
+            if socket.send(&response).await.is_err() {
+                break;
+            }
             continue;
         }
 
@@ -904,6 +979,55 @@ mod tests {
         assert!(record.contains("0x004C"));
         assert!(record.contains("0x0265"));
         assert!(record.contains("0x0318"));
+    }
+
+    #[test]
+    fn virtualizes_host_writes_without_mutating_the_source() {
+        let mut state = VirtualControlState::default();
+        assert_eq!(
+            virtual_control_response(&[0x71], &mut state),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            virtual_control_response(&[0x53, 0xc6, 0x01, 0x18, 0x02, 0x20], &mut state),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            virtual_control_response(&[0x53, 0xf2, 0x21, 0x01], &mut state),
+            Some(vec![0x00])
+        );
+        assert_eq!(state.selector, None);
+    }
+
+    #[test]
+    fn virtualizes_selector_based_apple_capability_reads() {
+        let mut state = VirtualControlState::default();
+        assert_eq!(
+            virtual_control_response(&[0x53, 0xff, 0xbb], &mut state),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            virtual_control_response(&[0x43, 0xf0], &mut state),
+            Some(vec![
+                0xa3, 0xf0, 0xbb, 0x01, 0x00, 0x71, 0x08, 0x20, 0x00, 0x15, 0x05, 0x30, 0x00, 0x18,
+                0x03,
+            ])
+        );
+        virtual_control_response(&[0x53, 0xff, 0x01], &mut state);
+        assert_eq!(
+            virtual_control_response(&[0x43, 0xf1], &mut state),
+            Some(vec![0xa3, 0xf1, 0x01, 0xdb, 0x00, 0x4b, 0x00])
+        );
+    }
+
+    #[test]
+    fn virtualizes_battery_reads_and_proxies_unknown_reads() {
+        let mut state = VirtualControlState::default();
+        assert_eq!(
+            virtual_control_response(&[0x41, 0x90], &mut state),
+            Some(vec![0xa1, 0x90, 0x00, 0x64])
+        );
+        assert_eq!(virtual_control_response(&[0x43, 0xaa], &mut state), None);
     }
 
     #[test]
