@@ -12,16 +12,15 @@ if [[ ! $adapter_address =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]]; then
     exit 2
 fi
 
-BTMGMT=${NEXDESK_BTMGMT:-btmgmt}
 HCICONFIG=${NEXDESK_HCICONFIG:-hciconfig}
 
 adapter_name=$(
-    "$BTMGMT" info | awk -v target="$adapter_address" '
+    "$HCICONFIG" -a | awk -v target="$adapter_address" '
         /^hci[0-9]+:/ {
             sub(/:/, "", $1)
             hci = $1
         }
-        /^[[:space:]]+addr / && toupper($2) == toupper(target) {
+        /^[[:space:]]+BD Address:/ && toupper($3) == toupper(target) {
             print hci
             exit
         }

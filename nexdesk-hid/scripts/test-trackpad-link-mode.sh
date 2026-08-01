@@ -6,35 +6,31 @@ HELPER=$SCRIPT_DIR/trackpad-link-mode.sh
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-cat >"$TMP_DIR/btmgmt" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-[[ ${1:-} == info ]]
-cat <<'INFO'
-hci0:	Primary controller
-	addr 88:A2:9E:5E:6D:88 version 9 manufacturer 305 class 0x002540
-hci1:	Primary controller
-	addr 6C:4C:BC:B5:44:FE version 10 manufacturer 93 class 0x002580
-INFO
-EOF
-
 cat >"$TMP_DIR/hciconfig" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${1:-} == -a ]]; then
+    cat <<'INFO'
+hci0:	Type: Primary  Bus: UART
+	BD Address: 88:A2:9E:5E:6D:88  ACL MTU: 1021:8
+hci1:	Type: Primary  Bus: USB
+	BD Address: 6C:4C:BC:B5:44:FE  ACL MTU: 1021:6
+INFO
+    exit
+fi
 printf '%s\n' "$*" >>"$FAKE_HCICONFIG_LOG"
 if [[ $# -eq 2 && $2 == lm ]]; then
     printf 'hci1:\tType: Primary  Bus: USB\n\tLink mode: %s \n' \
         "${FAKE_LINK_MODE:-ACCEPT CENTRAL}"
 fi
 EOF
-chmod 0755 "$TMP_DIR/btmgmt" "$TMP_DIR/hciconfig"
+chmod 0755 "$TMP_DIR/hciconfig"
 
-export NEXDESK_BTMGMT=$TMP_DIR/btmgmt
 export NEXDESK_HCICONFIG=$TMP_DIR/hciconfig
 export FAKE_HCICONFIG_LOG=$TMP_DIR/hciconfig.log
 
 output=$(
-    "$HELPER" 6c:4c:bc:b5:44:fe
+    "$HELPER" 6c:4c:bc:b5:44:fe </dev/null
 )
 [[ $output == *"adapter=hci1 address=6C:4C:BC:B5:44:FE mode=CENTRAL,ACCEPT"* ]]
 printf '%s\n' \
