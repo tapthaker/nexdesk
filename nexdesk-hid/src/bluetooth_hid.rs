@@ -3,11 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bluer::{
@@ -23,6 +19,7 @@ use crate::{
     hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
     routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
+    session::{self, ChannelExit, ChannelLifecycle},
 };
 
 // BlueZ's input plugin already owns the standard HID profile UUID because it
@@ -249,13 +246,15 @@ async fn serve_transport_loop(
         tokio::select! {
             result = control.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept an HID control connection")?;
-                println!("bluetooth-hid peer={} channel=control state=connected", peer.addr);
-                tokio::spawn(handle_control(socket, peer.addr.to_string()));
+                let session_id = session::next_session_id();
+                println!("bluetooth-hid peer={} session={session_id} channel=control direction=inbound state=connected", peer.addr);
+                tokio::spawn(handle_control(socket, peer.addr.to_string(), session_id, "inbound"));
             }
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept an HID interrupt connection")?;
-                println!("bluetooth-hid peer={} channel=interrupt state=connected", peer.addr);
-                tokio::spawn(handle_interrupt(socket, peer.addr.to_string()));
+                let session_id = session::next_session_id();
+                println!("bluetooth-hid peer={} session={session_id} channel=interrupt direction=inbound state=connected", peer.addr);
+                tokio::spawn(handle_interrupt(socket, peer.addr.to_string(), session_id, "inbound"));
             }
             result = tokio::signal::ctrl_c() => {
                 result.wrap_err("failed to listen for the shutdown signal")?;
@@ -356,12 +355,10 @@ async fn serve_routing_loop(
         .wrap_err("failed to start the keyboard input thread")?;
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
-    let next_connection_id = Arc::new(AtomicU64::new(1));
     for remote_address in remote_addresses {
         tokio::spawn(maintain_outbound_host(
             local_address,
             remote_address,
-            next_connection_id.clone(),
             peer_event_tx.clone(),
         ));
     }
@@ -375,19 +372,20 @@ async fn serve_routing_loop(
         tokio::select! {
             result = control.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept an HID control connection")?;
-                println!("bluetooth-hid peer={} channel=control state=connected", peer.addr);
-                tokio::spawn(handle_control(socket, peer.addr.to_string()));
+                let session_id = session::next_session_id();
+                println!("bluetooth-hid peer={} session={session_id} channel=control direction=inbound state=connected", peer.addr);
+                tokio::spawn(handle_control(socket, peer.addr.to_string(), session_id, "inbound"));
             }
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept an HID interrupt connection")?;
                 let peer = peer.addr.to_string();
-                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
-                println!("bluetooth-hid peer={peer} channel=interrupt direction=inbound state=connected");
+                let id = session::next_session_id();
+                println!("bluetooth-hid peer={peer} session={id} channel=interrupt direction=inbound state=connected");
                 let (report_tx, report_rx) = mpsc::unbounded_channel();
                 peers.insert(peer.clone(), PeerChannel { id, reports: report_tx });
                 let disconnected_tx = peer_event_tx.clone();
                 tokio::spawn(async move {
-                    handle_routed_interrupt(socket, peer.clone(), report_rx).await;
+                    handle_routed_interrupt(socket, peer.clone(), report_rx, id, "inbound").await;
                     let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
                 });
             }
@@ -425,7 +423,7 @@ async fn serve_routing_loop(
                     if let Some(action) = router.release_selected() {
                         dispatch(&mut peers, action);
                     }
-                    eprintln!("keyboard-route input=waiting error={error}");
+                    crate::diagnostics::error(format!("keyboard-route input=waiting state=disconnected error={error:?}"));
                 }
                 None => bail!("keyboard routing event source stopped unexpectedly"),
             },
@@ -441,14 +439,14 @@ async fn serve_routing_loop(
 async fn maintain_outbound_host(
     local_address: Address,
     remote_address: Address,
-    next_connection_id: Arc<AtomicU64>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
 ) {
     let peer = remote_address.to_string();
     loop {
         match connect_hid_host(local_address, remote_address).await {
             Ok((control, interrupt)) => {
-                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                let id = session::next_session_id();
+                let started = Instant::now();
                 let (report_tx, report_rx) = mpsc::unbounded_channel();
                 if peer_events
                     .send(PeerEvent::Connected {
@@ -458,25 +456,37 @@ async fn maintain_outbound_host(
                     })
                     .is_err()
                 {
+                    crate::diagnostics::event(format!(
+                        "bluetooth-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=disconnected cause=router-stopped duration_ms=0"
+                    ));
                     return;
                 }
                 println!(
-                    "bluetooth-hid peer={peer} channels=control,interrupt direction=outbound state=connected"
+                    "bluetooth-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=connected"
                 );
 
-                tokio::select! {
-                    _ = handle_control(control, peer.clone()) => {}
-                    _ = handle_routed_interrupt(interrupt, peer.clone(), report_rx) => {}
-                }
+                let (trigger_channel, exit) = tokio::select! {
+                    exit = handle_control(control, peer.clone(), id, "outbound") => ("control", exit),
+                    exit = handle_routed_interrupt(interrupt, peer.clone(), report_rx, id, "outbound") => ("interrupt", exit),
+                };
+                session::log_paired_disconnect(
+                    "bluetooth-hid",
+                    &peer,
+                    id,
+                    "outbound",
+                    started,
+                    trigger_channel,
+                    &exit,
+                );
                 let _ = peer_events.send(PeerEvent::Disconnected {
                     address: peer.clone(),
                     id,
                 });
             }
             Err(error) => {
-                eprintln!(
+                crate::diagnostics::error(format!(
                     "bluetooth-hid peer={peer} direction=outbound state=retry error={error:#}"
-                );
+                ));
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -541,32 +551,46 @@ fn dispatch(peers: &mut BTreeMap<String, PeerChannel>, action: RouteAction) {
     };
     if peer.reports.send(action.report).is_err() {
         peers.remove(&action.address);
-        eprintln!(
-            "keyboard-route destination={} reason={:?} state=disconnected",
+        crate::diagnostics::error(format!(
+            "keyboard-route destination={} reason={:?} state=disconnected cause=routing-queue-closed",
             action.address, action.reason
-        );
+        ));
     }
 }
 
-async fn handle_control(socket: SeqPacket, peer: String) {
+async fn handle_control(
+    socket: SeqPacket,
+    peer: String,
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "bluetooth-hid",
+        peer.clone(),
+        session_id,
+        "control",
+        direction,
+    );
     let mut buffer = [0_u8; 64];
     loop {
         match socket.recv(&mut buffer).await {
-            Ok(0) => break,
+            Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
             Ok(length) => {
+                lifecycle.received(length);
                 let packet = &buffer[..length];
                 println!("bluetooth-hid peer={peer} channel=control received={packet:02x?}");
                 if let Some(response) = control_response(packet) {
-                    let _ = socket.send(response).await;
+                    if let Err(error) = socket.send(response).await {
+                        return lifecycle.finish(ChannelExit::error("send-error", error));
+                    }
+                    lifecycle.sent(response.len());
                 }
             }
             Err(error) => {
-                eprintln!("bluetooth-hid peer={peer} channel=control error={error}");
-                break;
+                return lifecycle.finish(ChannelExit::error("receive-error", error));
             }
         }
     }
-    println!("bluetooth-hid peer={peer} channel=control state=disconnected");
 }
 
 fn control_response(packet: &[u8]) -> Option<&'static [u8]> {
@@ -577,61 +601,85 @@ fn control_response(packet: &[u8]) -> Option<&'static [u8]> {
     }
 }
 
-async fn handle_interrupt(socket: SeqPacket, peer: String) {
+async fn handle_interrupt(
+    socket: SeqPacket,
+    peer: String,
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "bluetooth-hid",
+        peer.clone(),
+        session_id,
+        "interrupt",
+        direction,
+    );
     let release_report = KeyboardState::default().release_all().interrupt_packet();
     if let Err(error) = socket.send(&release_report).await {
-        eprintln!("bluetooth-hid peer={peer} channel=interrupt initialization_error={error}");
-        return;
+        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
     }
+    lifecycle.sent(release_report.len());
 
     let mut buffer = [0_u8; 64];
     loop {
         match socket.recv(&mut buffer).await {
-            Ok(0) => break,
-            Ok(length) => log_interrupt_input(&peer, &buffer[..length]),
+            Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
+            Ok(length) => {
+                lifecycle.received(length);
+                log_interrupt_input(&peer, &buffer[..length]);
+            }
             Err(error) => {
-                eprintln!("bluetooth-hid peer={peer} channel=interrupt error={error}");
-                break;
+                return lifecycle.finish(ChannelExit::error("receive-error", error));
             }
         }
     }
-    println!("bluetooth-hid peer={peer} channel=interrupt state=disconnected");
 }
 
 async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
     mut reports: mpsc::UnboundedReceiver<KeyboardReport>,
-) {
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "bluetooth-hid",
+        peer.clone(),
+        session_id,
+        "interrupt",
+        direction,
+    );
     let release_report = KeyboardReport::default().interrupt_packet();
     if let Err(error) = socket.send(&release_report).await {
-        eprintln!("bluetooth-hid peer={peer} channel=interrupt initialization_error={error}");
-        return;
+        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
     }
+    lifecycle.sent(release_report.len());
 
     let mut buffer = [0_u8; 64];
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
-                Ok(0) => break,
-                Ok(length) => log_interrupt_input(&peer, &buffer[..length]),
+                Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
+                Ok(length) => {
+                    lifecycle.received(length);
+                    log_interrupt_input(&peer, &buffer[..length]);
+                }
                 Err(error) => {
-                    eprintln!("bluetooth-hid peer={peer} channel=interrupt error={error}");
-                    break;
+                    return lifecycle.finish(ChannelExit::error("receive-error", error));
                 }
             },
             report = reports.recv() => match report {
                 Some(report) => {
-                    if let Err(error) = socket.send(&report.interrupt_packet()).await {
-                        eprintln!("bluetooth-hid peer={peer} channel=interrupt send_error={error}");
-                        break;
+                    let packet = report.interrupt_packet();
+                    if let Err(error) = socket.send(&packet).await {
+                        return lifecycle.finish(ChannelExit::error("send-error", error));
                     }
+                    lifecycle.sent(packet.len());
                 }
-                None => break,
+                None => return lifecycle.finish(ChannelExit::normal("routing-queue-closed")),
             }
         }
     }
-    println!("bluetooth-hid peer={peer} channel=interrupt state=disconnected");
 }
 
 fn log_interrupt_input(peer: &str, packet: &[u8]) {

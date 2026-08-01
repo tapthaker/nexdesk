@@ -4,6 +4,7 @@ mod hci_monitor;
 mod hid;
 mod input;
 mod routing;
+mod session;
 mod trackpad_hid;
 
 use std::{num::NonZeroU32, path::PathBuf, time::Duration};
@@ -146,7 +147,7 @@ fn main() -> Result<()> {
         }
         Command::InputMonitor { .. } => {}
     }
-    match command {
+    let result = match command {
         Command::Route {
             adapter,
             alias,
@@ -168,7 +169,7 @@ fn main() -> Result<()> {
                 route_state,
                 input: CaptureOptions { device, name },
             },
-        )?,
+        ),
         Command::HidServer {
             adapter,
             alias,
@@ -178,7 +179,7 @@ fn main() -> Result<()> {
             alias,
             pairing_window: pairing_seconds
                 .map(|seconds| Duration::from_secs(u64::from(seconds.get()))),
-        })?,
+        }),
         Command::TrackpadRoute {
             adapter,
             alias,
@@ -197,7 +198,7 @@ fn main() -> Result<()> {
                 trackpad,
                 route_state,
             },
-        )?,
+        ),
         Command::TrackpadServer {
             adapter,
             alias,
@@ -207,7 +208,7 @@ fn main() -> Result<()> {
             alias,
             pairing_window: pairing_seconds
                 .map(|seconds| Duration::from_secs(u64::from(seconds.get()))),
-        })?,
+        }),
         Command::InputMonitor {
             device,
             name,
@@ -218,9 +219,14 @@ fn main() -> Result<()> {
             name,
             events,
             hid_reports,
-        })?,
+        }),
+    };
+    if let Err(error) = &result {
+        diagnostics::error(format!(
+            "nexdesk-hid state=stopped cause=fatal-error error={error:#?}"
+        ));
     }
-    Ok(())
+    result
 }
 
 fn destinations(left_host: Address, right_host: Address) -> Vec<Destination> {

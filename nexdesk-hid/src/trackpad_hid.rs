@@ -2,10 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -22,6 +19,7 @@ use crate::{
     bluetooth_hid::resolve_adapter_name,
     hid::{TRACKPAD_ENABLE_MULTITOUCH, TRACKPAD_RELEASE_PACKET, TRACKPAD_REPORT_DESCRIPTOR},
     routing::Destination,
+    session::{self, ChannelExit, ChannelLifecycle},
 };
 
 const PROFILE_REGISTRATION_UUID: Uuid = Uuid::from_u128(0x4e65_7864_6573_6b2d_5450_4144_5052_4f46);
@@ -204,11 +202,15 @@ async fn serve_transport_loop(
         tokio::select! {
             result = control.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad control connection")?;
-                tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone()));
+                let session_id = session::next_session_id();
+                println!("trackpad-hid peer={} session={session_id} channel=control direction=inbound state=connected", peer.addr);
+                tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone(), session_id, "inbound"));
             }
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad interrupt connection")?;
-                tokio::spawn(handle_transport_interrupt(socket, peer.addr.to_string()));
+                let session_id = session::next_session_id();
+                println!("trackpad-hid peer={} session={session_id} channel=interrupt direction=inbound state=connected", peer.addr);
+                tokio::spawn(handle_transport_interrupt(socket, peer.addr.to_string(), session_id, "inbound"));
             }
             result = tokio::signal::ctrl_c() => {
                 result.wrap_err("failed to listen for shutdown")?;
@@ -301,12 +303,10 @@ async fn serve_routing_loop(
     ));
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
-    let next_connection_id = Arc::new(AtomicU64::new(1));
     for remote_address in remote_addresses {
         tokio::spawn(maintain_outbound_host(
             local_address,
             remote_address,
-            next_connection_id.clone(),
             peer_event_tx.clone(),
             source_rx.clone(),
             connection_gate.clone(),
@@ -322,25 +322,32 @@ async fn serve_routing_loop(
             result = control.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad control connection")?;
                 if peer.addr == trackpad_address {
-                    println!("trackpad-source peer={} channel=control direction=inbound state=connected", peer.addr);
-                    let _ = inbound_source_tx.send(InboundSourceChannel::Control(socket));
+                    println!("trackpad-source peer={} session=pending channel=control direction=inbound state=accepted", peer.addr);
+                    if inbound_source_tx.send(InboundSourceChannel::Control(socket)).is_err() {
+                        log_unpaired_source_channel(&peer.addr.to_string(), "control", "source-manager-stopped");
+                    }
                 } else {
-                    tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone()));
+                    let session_id = session::next_session_id();
+                    println!("trackpad-hid peer={} session={session_id} channel=control direction=inbound state=connected", peer.addr);
+                    tokio::spawn(handle_host_control(socket, peer.addr.to_string(), source_rx.clone(), session_id, "inbound"));
                 }
             }
             result = interrupt.accept() => {
                 let (socket, peer) = result.wrap_err("failed to accept a trackpad interrupt connection")?;
                 if peer.addr == trackpad_address {
-                    println!("trackpad-source peer={} channel=interrupt direction=inbound state=connected", peer.addr);
-                    let _ = inbound_source_tx.send(InboundSourceChannel::Interrupt(socket));
+                    println!("trackpad-source peer={} session=pending channel=interrupt direction=inbound state=accepted", peer.addr);
+                    if inbound_source_tx.send(InboundSourceChannel::Interrupt(socket)).is_err() {
+                        log_unpaired_source_channel(&peer.addr.to_string(), "interrupt", "source-manager-stopped");
+                    }
                 } else {
                     let peer = peer.addr.to_string();
-                    let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                    let id = session::next_session_id();
+                    println!("trackpad-hid peer={peer} session={id} channel=interrupt direction=inbound state=connected");
                     let (packet_tx, packet_rx) = mpsc::unbounded_channel();
                     peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
                     let disconnected_tx = peer_event_tx.clone();
                     tokio::spawn(async move {
-                        handle_routed_interrupt(socket, peer.clone(), packet_rx).await;
+                        handle_routed_interrupt(socket, peer.clone(), packet_rx, id, "inbound").await;
                         let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
                     });
                 }
@@ -397,7 +404,9 @@ async fn serve_routing_loop(
                         println!("trackpad-route selected={selected} source=route-state state=switched");
                     }
                     Ok(_) => {}
-                    Err(error) => eprintln!("trackpad-route route-state error={error:#}"),
+                    Err(error) => crate::diagnostics::error(format!(
+                        "trackpad-route route-state state=error error={error:#}"
+                    )),
                 }
             }
             result = tokio::signal::ctrl_c() => {
@@ -450,32 +459,40 @@ async fn maintain_physical_trackpad(
 ) {
     let peer = trackpad_address.to_string();
     loop {
-        let connection = match receive_inbound_source(&mut inbound).await {
-            Some(connection) => {
-                println!("trackpad-source peer={peer} channels=control,interrupt direction=inbound state=connected");
-                Ok(connection)
-            }
+        let connection = match receive_inbound_source(&mut inbound, &peer).await {
+            Some((control, interrupt)) => Ok((control, interrupt, "inbound")),
             None => {
                 let _guard = connection_gate.lock().await;
-                connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium)).await
+                connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium))
+                    .await
+                    .map(|(control, interrupt)| (control, interrupt, "outbound"))
             }
         };
         match connection {
-            Ok((control, interrupt)) => match enable_multitouch(&control).await {
-                Ok(()) => {
-                    let (request_tx, request_rx) = mpsc::channel(16);
-                    source_tx.send_replace(Some(request_tx));
-                    println!("trackpad-source peer={peer} mode=native-multitouch state=connected");
-                    run_physical_connection(control, interrupt, request_rx, &events, &peer).await;
+            Ok((control, interrupt, direction)) => {
+                let session_id = session::next_session_id();
+                println!("trackpad-source peer={peer} session={session_id} channels=control,interrupt direction={direction} state=connected");
+                match enable_multitouch(&control).await {
+                    Ok(()) => {
+                        let (request_tx, request_rx) = mpsc::channel(16);
+                        source_tx.send_replace(Some(request_tx));
+                        println!("trackpad-source peer={peer} session={session_id} mode=native-multitouch state=connected");
+                        run_physical_connection(
+                            control, interrupt, request_rx, &events, &peer, session_id, direction,
+                        )
+                        .await;
+                    }
+                    Err(error) => {
+                        crate::diagnostics::error(format!(
+                            "trackpad-source peer={peer} session={session_id} channels=control,interrupt direction={direction} state=disconnected cause=initialization-failed duration_ms=0 error={error:#?}"
+                        ));
+                    }
                 }
-                Err(error) => {
-                    eprintln!(
-                        "trackpad-source peer={peer} state=initialization-failed error={error:#}"
-                    );
-                }
-            },
+            }
             Err(error) => {
-                eprintln!("trackpad-source peer={peer} state=retry error={error:#}");
+                crate::diagnostics::error(format!(
+                    "trackpad-source peer={peer} state=retry error={error:#}"
+                ));
             }
         }
         source_tx.send_replace(None);
@@ -488,6 +505,7 @@ async fn maintain_physical_trackpad(
 
 async fn receive_inbound_source(
     inbound: &mut mpsc::UnboundedReceiver<InboundSourceChannel>,
+    peer: &str,
 ) -> Option<(SeqPacket, SeqPacket)> {
     let deadline = tokio::time::sleep(Duration::from_secs(1));
     tokio::pin!(deadline);
@@ -496,16 +514,46 @@ async fn receive_inbound_source(
     loop {
         tokio::select! {
             channel = inbound.recv() => match channel {
-                Some(InboundSourceChannel::Control(socket)) => control = Some(socket),
-                Some(InboundSourceChannel::Interrupt(socket)) => interrupt = Some(socket),
-                None => return None,
+                Some(InboundSourceChannel::Control(socket)) => {
+                    if control.replace(socket).is_some() {
+                        log_unpaired_source_channel(peer, "control", "replaced-before-pair");
+                    }
+                }
+                Some(InboundSourceChannel::Interrupt(socket)) => {
+                    if interrupt.replace(socket).is_some() {
+                        log_unpaired_source_channel(peer, "interrupt", "replaced-before-pair");
+                    }
+                }
+                None => {
+                    if control.is_some() {
+                        log_unpaired_source_channel(peer, "control", "source-listener-stopped");
+                    }
+                    if interrupt.is_some() {
+                        log_unpaired_source_channel(peer, "interrupt", "source-listener-stopped");
+                    }
+                    return None;
+                },
             },
-            _ = &mut deadline => return None,
+            _ = &mut deadline => {
+                if control.is_some() {
+                    log_unpaired_source_channel(peer, "control", "channel-pair-timeout");
+                }
+                if interrupt.is_some() {
+                    log_unpaired_source_channel(peer, "interrupt", "channel-pair-timeout");
+                }
+                return None;
+            },
         }
         if control.is_some() && interrupt.is_some() {
             return Some((control.take().unwrap(), interrupt.take().unwrap()));
         }
     }
+}
+
+fn log_unpaired_source_channel(peer: &str, channel: &str, cause: &str) {
+    crate::diagnostics::event(format!(
+        "trackpad-source peer={peer} session=pending channel={channel} direction=inbound state=disconnected cause={cause}"
+    ));
 }
 
 async fn run_physical_connection(
@@ -514,38 +562,67 @@ async fn run_physical_connection(
     requests: mpsc::Receiver<PhysicalRequest>,
     events: &mpsc::UnboundedSender<SourceEvent>,
     peer: &str,
+    session_id: u64,
+    direction: &'static str,
 ) {
+    let started = Instant::now();
+    let mut lifecycle =
+        ChannelLifecycle::new("trackpad-source", peer, session_id, "interrupt", direction);
     force_active_link(&interrupt, peer, "source-interrupt");
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
-    let control_worker = run_physical_control(control, requests, peer);
+    let control_worker = run_physical_control(control, requests, peer, session_id, direction);
     tokio::pin!(control_worker);
     loop {
         tokio::select! {
-            result = interrupt.recv(&mut interrupt_buffer) => match result {
-                Ok(0) => return,
-                Ok(length) => {
-                    report_count += 1;
-                    let packet = RoutedPacket::now(interrupt_buffer[..length].to_vec());
-                    let report_id = packet.bytes.get(1).copied().unwrap_or_default();
-                    let should_log =
-                        observed_report_ids.insert(report_id) || should_log_report_count(report_count);
-                    if events.send(SourceEvent::Packet(packet)).is_err() {
-                        return;
+            result = interrupt.recv(&mut interrupt_buffer) => {
+                let exit = match result {
+                    Ok(0) => lifecycle.finish(ChannelExit::normal("peer-closed")),
+                    Ok(length) => {
+                        lifecycle.received(length);
+                        report_count += 1;
+                        let packet = RoutedPacket::now(interrupt_buffer[..length].to_vec());
+                        let report_id = packet.bytes.get(1).copied().unwrap_or_default();
+                        let should_log = observed_report_ids.insert(report_id)
+                            || should_log_report_count(report_count);
+                        if events.send(SourceEvent::Packet(packet)).is_err() {
+                            lifecycle.finish(ChannelExit::normal("router-stopped"))
+                        } else {
+                            if should_log {
+                                println!(
+                                    "trackpad-source peer={peer} session={session_id} reports={report_count} report_id=0x{report_id:02x} bytes={length}"
+                                );
+                            }
+                            continue;
+                        }
                     }
-                    if should_log {
-                        println!(
-                            "trackpad-source peer={peer} reports={report_count} report_id=0x{report_id:02x} bytes={length}"
-                        );
-                    }
-                }
-                Err(error) => {
-                    eprintln!("trackpad-source peer={peer} channel=interrupt error={error}");
-                    return;
-                }
+                    Err(error) => lifecycle.finish(ChannelExit::error("receive-error", error)),
+                };
+                session::log_paired_disconnect(
+                    "trackpad-source",
+                    peer,
+                    session_id,
+                    direction,
+                    started,
+                    "interrupt",
+                    &exit,
+                );
+                return;
             },
-            () = &mut control_worker => return,
+            control_exit = &mut control_worker => {
+                lifecycle.finish(ChannelExit::normal("paired-channel-ended"));
+                session::log_paired_disconnect(
+                    "trackpad-source",
+                    peer,
+                    session_id,
+                    direction,
+                    started,
+                    "control",
+                    &control_exit,
+                );
+                return;
+            },
         }
     }
 }
@@ -554,7 +631,11 @@ async fn run_physical_control(
     control: SeqPacket,
     mut requests: mpsc::Receiver<PhysicalRequest>,
     peer: &str,
-) {
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle =
+        ChannelLifecycle::new("trackpad-source", peer, session_id, "control", direction);
     let mut control_ready = true;
     while let Some(request) = requests.recv().await {
         if !control_ready {
@@ -563,15 +644,23 @@ async fn run_physical_control(
             ));
             continue;
         }
+        let request_bytes = request.packet.len();
         let response = transact_control(&control, &request.packet)
             .await
             .map_err(|error| format!("{error:#}"));
+        lifecycle.sent(request_bytes);
+        if let Ok(response) = &response {
+            lifecycle.received(response.len());
+        }
         if let Err(error) = &response {
             control_ready = false;
-            eprintln!("trackpad-source peer={peer} channel=control state=not-ready error={error}");
+            crate::diagnostics::error(format!(
+                "trackpad-source peer={peer} session={session_id} channel=control state=not-ready error={error:?}"
+            ));
         }
         let _ = request.response.send(response);
     }
+    lifecycle.finish(ChannelExit::normal("control-request-queue-closed"))
 }
 
 async fn transact_control(control: &SeqPacket, packet: &[u8]) -> Result<Vec<u8>> {
@@ -601,7 +690,6 @@ async fn enable_multitouch(control: &SeqPacket) -> Result<()> {
 async fn maintain_outbound_host(
     local_address: Address,
     remote_address: Address,
-    next_connection_id: Arc<AtomicU64>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     mut source_rx: watch::Receiver<Option<PhysicalSender>>,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
@@ -610,6 +698,9 @@ async fn maintain_outbound_host(
     loop {
         while source_rx.borrow().is_none() {
             if source_rx.changed().await.is_err() {
+                crate::diagnostics::event(format!(
+                    "trackpad-hid peer={peer} direction=outbound state=stopped cause=source-monitor-stopped"
+                ));
                 return;
             }
         }
@@ -619,7 +710,8 @@ async fn maintain_outbound_host(
         };
         match connection {
             Ok((control, interrupt)) => {
-                let id = next_connection_id.fetch_add(1, Ordering::Relaxed);
+                let id = session::next_session_id();
+                let started = Instant::now();
                 let (packet_tx, packet_rx) = mpsc::unbounded_channel();
                 if peer_events
                     .send(PeerEvent::Connected {
@@ -629,22 +721,34 @@ async fn maintain_outbound_host(
                     })
                     .is_err()
                 {
+                    crate::diagnostics::event(format!(
+                        "trackpad-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=disconnected cause=router-stopped duration_ms=0"
+                    ));
                     return;
                 }
-                println!("trackpad-hid peer={peer} channels=control,interrupt direction=outbound state=connected");
-                tokio::select! {
-                    _ = handle_host_control(control, peer.clone(), source_rx.clone()) => {}
-                    _ = handle_routed_interrupt(interrupt, peer.clone(), packet_rx) => {}
-                }
+                println!("trackpad-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=connected");
+                let (trigger_channel, exit) = tokio::select! {
+                    exit = handle_host_control(control, peer.clone(), source_rx.clone(), id, "outbound") => ("control", exit),
+                    exit = handle_routed_interrupt(interrupt, peer.clone(), packet_rx, id, "outbound") => ("interrupt", exit),
+                };
+                session::log_paired_disconnect(
+                    "trackpad-hid",
+                    &peer,
+                    id,
+                    "outbound",
+                    started,
+                    trigger_channel,
+                    &exit,
+                );
                 let _ = peer_events.send(PeerEvent::Disconnected {
                     address: peer.clone(),
                     id,
                 });
             }
             Err(error) => {
-                eprintln!(
+                crate::diagnostics::error(format!(
                     "trackpad-hid peer={peer} direction=outbound state=retry error={error:#}"
-                );
+                ));
             }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -766,33 +870,46 @@ async fn handle_host_control(
     socket: SeqPacket,
     peer: String,
     source_rx: watch::Receiver<Option<PhysicalSender>>,
-) {
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "trackpad-hid",
+        peer.clone(),
+        session_id,
+        "control",
+        direction,
+    );
     let mut buffer = [0_u8; 512];
     let mut virtual_state = VirtualControlState::default();
     loop {
         let length = match socket.recv(&mut buffer).await {
-            Ok(0) => break,
+            Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
             Ok(length) => length,
             Err(error) => {
-                eprintln!("trackpad-hid peer={peer} channel=control error={error}");
-                break;
+                return lifecycle.finish(ChannelExit::error("receive-error", error));
             }
         };
+        lifecycle.received(length);
         let packet = buffer[..length].to_vec();
         println!("trackpad-hid peer={peer} channel=control received={packet:02x?}");
         if let Some(response) = virtual_control_response(&packet, &mut virtual_state) {
             println!(
                 "trackpad-hid peer={peer} channel=control policy=virtual response={response:02x?}"
             );
-            if socket.send(&response).await.is_err() {
-                break;
+            if let Err(error) = socket.send(&response).await {
+                return lifecycle.finish(ChannelExit::error("send-error", error));
             }
+            lifecycle.sent(response.len());
             continue;
         }
 
         let source = source_rx.borrow().clone();
         let Some(source) = source else {
-            let _ = socket.send(&[0x01]).await;
+            if let Err(error) = socket.send(&[0x01]).await {
+                return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
+            }
+            lifecycle.sent(1);
             continue;
         };
         let (response_tx, response_rx) = oneshot::channel();
@@ -804,43 +921,84 @@ async fn handle_host_control(
             .await
             .is_err()
         {
-            let _ = socket.send(&[0x01]).await;
+            crate::diagnostics::error(format!(
+                "trackpad-hid peer={peer} session={session_id} channel=control state=not-ready cause=physical-request-queue-closed"
+            ));
+            if let Err(error) = socket.send(&[0x01]).await {
+                return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
+            }
+            lifecycle.sent(1);
             continue;
         }
-        match tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_millis(250), response_rx).await
-        {
-            Ok(Ok(Ok(response))) => {
-                println!("trackpad-hid peer={peer} channel=control response={response:02x?}");
-                if socket.send(&response).await.is_err() {
-                    break;
-                }
+        let (response, failure) =
+            match tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_millis(250), response_rx)
+                .await
+            {
+                Ok(Ok(Ok(response))) => (Some(response), None),
+                Ok(Ok(Err(error))) => (None, Some(("physical-control-error", error))),
+                Ok(Err(_)) => (
+                    None,
+                    Some((
+                        "physical-response-channel-closed",
+                        "physical response sender was dropped".to_owned(),
+                    )),
+                ),
+                Err(_) => (
+                    None,
+                    Some((
+                        "physical-response-timeout",
+                        "timed out waiting for physical response worker".to_owned(),
+                    )),
+                ),
+            };
+        if let Some(response) = response {
+            println!("trackpad-hid peer={peer} channel=control response={response:02x?}");
+            if let Err(error) = socket.send(&response).await {
+                return lifecycle.finish(ChannelExit::error("send-error", error));
             }
-            Ok(Ok(Err(error))) => {
-                eprintln!("trackpad-hid peer={peer} control-proxy error={error}");
-                let _ = socket.send(&[0x01]).await;
+            lifecycle.sent(response.len());
+        } else if let Some((cause, error)) = failure {
+            crate::diagnostics::error(format!(
+                "trackpad-hid peer={peer} session={session_id} channel=control state=not-ready cause={cause} error={error:?}"
+            ));
+            if let Err(error) = socket.send(&[0x01]).await {
+                return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
             }
-            Ok(Err(_)) | Err(_) => {
-                let _ = socket.send(&[0x01]).await;
-            }
+            lifecycle.sent(1);
         }
     }
-    println!("trackpad-hid peer={peer} channel=control state=disconnected");
 }
 
-async fn handle_transport_interrupt(socket: SeqPacket, peer: String) {
+async fn handle_transport_interrupt(
+    socket: SeqPacket,
+    peer: String,
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "trackpad-hid",
+        peer.clone(),
+        session_id,
+        "interrupt",
+        direction,
+    );
     force_active_link(&socket, &peer, "host-interrupt");
-    if socket.send(TRACKPAD_RELEASE_PACKET).await.is_err() {
-        return;
+    if let Err(error) = socket.send(TRACKPAD_RELEASE_PACKET).await {
+        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
     }
+    lifecycle.sent(TRACKPAD_RELEASE_PACKET.len());
     let mut buffer = [0_u8; 512];
     loop {
         match socket.recv(&mut buffer).await {
-            Ok(0) => return,
-            Ok(length) => println!(
-                "trackpad-hid peer={peer} channel=interrupt received={:02x?}",
-                &buffer[..length]
-            ),
-            Err(_) => return,
+            Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
+            Ok(length) => {
+                lifecycle.received(length);
+                println!(
+                    "trackpad-hid peer={peer} channel=interrupt received={:02x?}",
+                    &buffer[..length]
+                );
+            }
+            Err(error) => return lifecycle.finish(ChannelExit::error("receive-error", error)),
         }
     }
 }
@@ -849,26 +1007,37 @@ async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
     mut packets: mpsc::UnboundedReceiver<RoutedPacket>,
-) {
+    session_id: u64,
+    direction: &'static str,
+) -> ChannelExit {
+    let mut lifecycle = ChannelLifecycle::new(
+        "trackpad-hid",
+        peer.clone(),
+        session_id,
+        "interrupt",
+        direction,
+    );
     force_active_link(&socket, &peer, "host-interrupt");
     if let Err(error) = socket.send(TRACKPAD_RELEASE_PACKET).await {
-        eprintln!("trackpad-hid peer={peer} channel=interrupt initialization_error={error}");
-        return;
+        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
     }
+    lifecycle.sent(TRACKPAD_RELEASE_PACKET.len());
     let mut buffer = [0_u8; 512];
     let mut sent_count = 0_u64;
     let mut latency = ForwardLatencyStats::default();
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
-                Ok(0) => return,
-                Ok(length) => println!(
-                    "trackpad-hid peer={peer} channel=interrupt received={:02x?}",
-                    &buffer[..length]
-                ),
+                Ok(0) => return lifecycle.finish(ChannelExit::normal("peer-closed")),
+                Ok(length) => {
+                    lifecycle.received(length);
+                    println!(
+                        "trackpad-hid peer={peer} channel=interrupt received={:02x?}",
+                        &buffer[..length]
+                    );
+                }
                 Err(error) => {
-                    eprintln!("trackpad-hid peer={peer} channel=interrupt error={error}");
-                    return;
+                    return lifecycle.finish(ChannelExit::error("receive-error", error));
                 }
             },
             packet = packets.recv() => match packet {
@@ -876,9 +1045,9 @@ async fn handle_routed_interrupt(
                     let send_started = Instant::now();
                     let queue_delay = send_started.saturating_duration_since(packet.received_at);
                     if let Err(error) = socket.send(&packet.bytes).await {
-                        eprintln!("trackpad-hid peer={peer} channel=interrupt send_error={error}");
-                        return;
+                        return lifecycle.finish(ChannelExit::error("send-error", error));
                     }
+                    lifecycle.sent(packet.bytes.len());
                     let send_delay = send_started.elapsed();
                     let total_delay = packet.received_at.elapsed();
                     sent_count += 1;
@@ -891,7 +1060,7 @@ async fn handle_routed_interrupt(
                         latency.clear();
                     }
                 }
-                None => return,
+                None => return lifecycle.finish(ChannelExit::normal("routing-queue-closed")),
             }
         }
     }
@@ -950,9 +1119,9 @@ fn force_active_link(socket: &SeqPacket, peer: &str, channel: &str) {
         Ok(()) => println!(
             "trackpad-hid peer={peer} channel={channel} power=force-active state=configured"
         ),
-        Err(error) => {
-            eprintln!("trackpad-hid peer={peer} channel={channel} power=force-active error={error}")
-        }
+        Err(error) => crate::diagnostics::error(format!(
+            "trackpad-hid peer={peer} channel={channel} power=force-active state=failed error={error:?}"
+        )),
     }
 }
 
@@ -968,7 +1137,9 @@ fn dispatch_packet(
     };
     if peer.packets.send(packet).is_err() {
         peers.remove(address);
-        eprintln!("trackpad-route destination={address} source={source} state=disconnected");
+        crate::diagnostics::error(format!(
+            "trackpad-route destination={address} source={source} state=disconnected cause=routing-queue-closed"
+        ));
     }
 }
 

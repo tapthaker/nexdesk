@@ -93,6 +93,8 @@ See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/dat
 
 Each routing process passively monitors its adapter's filtered raw HCI event stream. Connection establishment, authentication, encryption, role and power-mode changes, controller errors, and every HCI Disconnect Complete event are logged with the permanent peer address and exact Bluetooth status/reason code. Existing links are seeded from the kernel connection list when a service starts, so a later disconnect remains attributable even when the ACL predates the process.
 
+Every HID control and interrupt session also emits one terminal lifecycle record. It identifies the session and channel, inbound/outbound direction, exact local cause (`peer-closed`, receive/send error, queue closure, pairing timeout, or paired-channel cancellation), duration, packet/byte totals, and any operating-system error. Paired host records identify which channel ended first. Fatal service exits and physical-control timeouts are persisted through the same sink.
+
 The Pi's journal lives in RAM, so lifecycle events are also flushed to bounded persistent files:
 
 ```text
