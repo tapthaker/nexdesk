@@ -87,6 +87,8 @@ For identical source-RX to UB500 completion measurements:
 
 Keep the physical source and both host interrupt sockets force-active. Do not restore the rejected guaranteed-QoS, automatic-flush, host-sniff, or report-coalescing experiments.
 
+The Trackpad process also measures the controller path through Linux's passive HCI monitor channel. Records beginning with `bluetooth-acl` correlate physical `0x31` reception, destination ACL submission, and controller completion while omitting report payloads. `source_to_tx` identifies kernel/L2CAP queuing; `tx_to_completion` identifies controller/radio delay; `total` covers both. This telemetry observes traffic only and does not change HCI flow control.
+
 ## Safe SliceMK bond recovery
 
 Do not re-pair a healthy SliceMK. First collect evidence if it stops reconnecting:

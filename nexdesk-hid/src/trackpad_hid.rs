@@ -74,6 +74,17 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .wrap_err("failed to connect to BlueZ")?;
     let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
     crate::hci_monitor::start(&adapter_name);
+    let acl_completion_rx = routing.as_ref().map(|routing| {
+        crate::hci_latency::start(
+            &adapter_name,
+            routing.trackpad.to_string(),
+            routing
+                .destinations
+                .iter()
+                .map(|destination| destination.address.clone())
+                .collect(),
+        )
+    });
     let adapter = session
         .adapter(&adapter_name)
         .wrap_err_with(|| format!("Bluetooth adapter {adapter_name:?} is unavailable"))?;
@@ -171,6 +182,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
             &adapter_name,
             address,
             routing,
+            acl_completion_rx.expect("routed Trackpad requires ACL completion telemetry"),
         )
         .await?;
     } else {
@@ -360,6 +372,7 @@ async fn serve_routing_loop(
     adapter_name: &str,
     local_address: Address,
     options: RoutingOptions,
+    mut acl_completion_rx: mpsc::Receiver<crate::hci_latency::CompletionSample>,
 ) -> Result<()> {
     let destinations = destination_map(&options.destinations)?;
     let remote_addresses = destinations
@@ -400,6 +413,7 @@ async fn serve_routing_loop(
     ));
 
     let mut peers = BTreeMap::new();
+    let mut acl_completion_monitor_open = true;
     let mut route_poll = tokio::time::interval(ROUTE_POLL_INTERVAL);
     route_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -467,6 +481,14 @@ async fn serve_routing_loop(
                 }
                 None => bail!("physical trackpad connection manager stopped unexpectedly"),
             },
+            sample = acl_completion_rx.recv(), if acl_completion_monitor_open => {
+                if sample.is_none() {
+                    acl_completion_monitor_open = false;
+                    crate::diagnostics::error(
+                        "bluetooth-acl-monitor state=stopped cause=sample-channel-closed"
+                    );
+                }
+            }
             _ = route_poll.tick() => {
                 match read_route_state(&options.route_state) {
                     Ok(label) if label != selected && destinations.contains_key(&label) => {

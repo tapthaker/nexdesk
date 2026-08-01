@@ -1,5 +1,6 @@
 mod bluetooth_hid;
 mod diagnostics;
+mod hci_latency;
 mod hci_monitor;
 mod hid;
 mod input;
