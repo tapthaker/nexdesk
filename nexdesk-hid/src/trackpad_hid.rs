@@ -37,6 +37,7 @@ const HOST_ROLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
 const PHYSICAL_INBOUND_GRACE: Duration = Duration::from_millis(250);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
+const HID_NOT_READY_RESPONSE: [u8; 1] = [0x01];
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -988,6 +989,33 @@ struct VirtualControlState {
     selector: Option<u8>,
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum HostControlDecision {
+    Virtual(Vec<u8>),
+    NotReady,
+    Physical,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct PhysicalResponseFailure {
+    cause: &'static str,
+    error: String,
+}
+
+fn host_control_decision(
+    packet: &[u8],
+    state: &mut VirtualControlState,
+    source_available: bool,
+) -> HostControlDecision {
+    if let Some(response) = virtual_control_response(packet, state) {
+        HostControlDecision::Virtual(response)
+    } else if source_available {
+        HostControlDecision::Physical
+    } else {
+        HostControlDecision::NotReady
+    }
+}
+
 fn virtual_control_response(packet: &[u8], state: &mut VirtualControlState) -> Option<Vec<u8>> {
     if matches!(packet.first(), Some(0x70 | 0x71)) {
         return Some(vec![0x00]);
@@ -1052,6 +1080,27 @@ fn virtual_f1_response(selector: Option<u8>) -> Option<Vec<u8>> {
     Some(response)
 }
 
+async fn await_physical_response(
+    response_rx: oneshot::Receiver<std::result::Result<Vec<u8>, String>>,
+    timeout: Duration,
+) -> std::result::Result<Vec<u8>, PhysicalResponseFailure> {
+    match tokio::time::timeout(timeout, response_rx).await {
+        Ok(Ok(Ok(response))) => Ok(response),
+        Ok(Ok(Err(error))) => Err(PhysicalResponseFailure {
+            cause: "physical-control-error",
+            error,
+        }),
+        Ok(Err(_)) => Err(PhysicalResponseFailure {
+            cause: "physical-response-channel-closed",
+            error: "physical response sender was dropped".to_owned(),
+        }),
+        Err(_) => Err(PhysicalResponseFailure {
+            cause: "physical-response-timeout",
+            error: "timed out waiting for physical response worker".to_owned(),
+        }),
+    }
+}
+
 async fn handle_host_control(
     socket: SeqPacket,
     peer: String,
@@ -1079,25 +1128,29 @@ async fn handle_host_control(
         lifecycle.received(length);
         let packet = buffer[..length].to_vec();
         println!("trackpad-hid peer={peer} channel=control received={packet:02x?}");
-        if let Some(response) = virtual_control_response(&packet, &mut virtual_state) {
-            println!(
-                "trackpad-hid peer={peer} channel=control policy=virtual response={response:02x?}"
-            );
-            if let Err(error) = socket.send(&response).await {
-                return lifecycle.finish(ChannelExit::error("send-error", error));
+        let source = source_rx.borrow().clone();
+        match host_control_decision(&packet, &mut virtual_state, source.is_some()) {
+            HostControlDecision::Virtual(response) => {
+                println!(
+                    "trackpad-hid peer={peer} channel=control policy=virtual response={response:02x?}"
+                );
+                if let Err(error) = socket.send(&response).await {
+                    return lifecycle.finish(ChannelExit::error("send-error", error));
+                }
+                lifecycle.sent(response.len());
+                continue;
             }
-            lifecycle.sent(response.len());
-            continue;
+            HostControlDecision::NotReady => {
+                if let Err(error) = socket.send(&HID_NOT_READY_RESPONSE).await {
+                    return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
+                }
+                lifecycle.sent(1);
+                continue;
+            }
+            HostControlDecision::Physical => {}
         }
 
-        let source = source_rx.borrow().clone();
-        let Some(source) = source else {
-            if let Err(error) = socket.send(&[0x01]).await {
-                return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
-            }
-            lifecycle.sent(1);
-            continue;
-        };
+        let source = source.expect("physical decision requires an available source");
         let (response_tx, response_rx) = oneshot::channel();
         if source
             .send(PhysicalRequest {
@@ -1110,47 +1163,32 @@ async fn handle_host_control(
             crate::diagnostics::error(format!(
                 "trackpad-hid peer={peer} session={session_id} channel=control state=not-ready cause=physical-request-queue-closed"
             ));
-            if let Err(error) = socket.send(&[0x01]).await {
+            if let Err(error) = socket.send(&HID_NOT_READY_RESPONSE).await {
                 return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
             }
             lifecycle.sent(1);
             continue;
         }
-        let (response, failure) =
-            match tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_millis(250), response_rx)
-                .await
-            {
-                Ok(Ok(Ok(response))) => (Some(response), None),
-                Ok(Ok(Err(error))) => (None, Some(("physical-control-error", error))),
-                Ok(Err(_)) => (
-                    None,
-                    Some((
-                        "physical-response-channel-closed",
-                        "physical response sender was dropped".to_owned(),
-                    )),
-                ),
-                Err(_) => (
-                    None,
-                    Some((
-                        "physical-response-timeout",
-                        "timed out waiting for physical response worker".to_owned(),
-                    )),
-                ),
-            };
-        if let Some(response) = response {
-            println!("trackpad-hid peer={peer} channel=control response={response:02x?}");
-            if let Err(error) = socket.send(&response).await {
-                return lifecycle.finish(ChannelExit::error("send-error", error));
+        match await_physical_response(response_rx, CONTROL_TIMEOUT + Duration::from_millis(250))
+            .await
+        {
+            Ok(response) => {
+                println!("trackpad-hid peer={peer} channel=control response={response:02x?}");
+                if let Err(error) = socket.send(&response).await {
+                    return lifecycle.finish(ChannelExit::error("send-error", error));
+                }
+                lifecycle.sent(response.len());
             }
-            lifecycle.sent(response.len());
-        } else if let Some((cause, error)) = failure {
-            crate::diagnostics::error(format!(
-                "trackpad-hid peer={peer} session={session_id} channel=control state=not-ready cause={cause} error={error:?}"
-            ));
-            if let Err(error) = socket.send(&[0x01]).await {
-                return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
+            Err(failure) => {
+                crate::diagnostics::error(format!(
+                    "trackpad-hid peer={peer} session={session_id} channel=control state=not-ready cause={} error={:?}",
+                    failure.cause, failure.error
+                ));
+                if let Err(error) = socket.send(&HID_NOT_READY_RESPONSE).await {
+                    return lifecycle.finish(ChannelExit::error("not-ready-send-error", error));
+                }
+                lifecycle.sent(1);
             }
-            lifecycle.sent(1);
         }
     }
 }
@@ -1416,6 +1454,57 @@ fn xml_escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    const RECORDED_MACOS_STARTUP: &[&[u8]] = &[
+        &[0x53, 0xf1, 0x02, 0x01],
+        &[0x53, 0xff, 0x00],
+        &[0x43, 0xf1],
+        &[0x53, 0xff, 0xbb],
+        &[0x43, 0xf0],
+        &[0x53, 0xc6, 0x01, 0x18, 0x02, 0x20],
+        &[0x53, 0xff, 0xbc],
+        &[0x43, 0xf0],
+        &[0x53, 0xff, 0x34],
+        &[0x43, 0xf0],
+        &[0x53, 0xff, 0x90],
+        &[0x41, 0xf0],
+        &[0x53, 0xf1, 0x01, 0xdb],
+        &[0x53, 0xff, 0x01],
+        &[0x43, 0xf1],
+        &[0x53, 0xff, 0xe0],
+        &[0x43, 0xf0],
+        &[0x53, 0xff, 0xdb],
+        &[0x43, 0xf1],
+        &[0x53, 0xff, 0x14],
+        &[0x43, 0xf0],
+        &[0x43, 0x4a],
+        &[0x53, 0xff, 0xc5],
+        &[0x43, 0xf0],
+        &[0x53, 0xff, 0xb8],
+        &[0x43, 0xf0],
+        &[0x53, 0xff, 0xbb],
+        &[0x43, 0xf0],
+        &[0x53, 0xf2, 0x21, 0x01],
+    ];
+    const RECORDED_OMARCHY_STARTUP: &[&[u8]] = &[
+        &[0x53, 0xf1, 0x02, 0x01],
+        &[0x41, 0x90],
+        &[0x41, 0x90],
+        &[0x41, 0x90],
+    ];
+
+    async fn replay_source_absent(label: &str, requests: &[&[u8]]) -> VirtualControlState {
+        let mut state = VirtualControlState::default();
+        for request in requests {
+            tokio::task::yield_now().await;
+            let decision = host_control_decision(request, &mut state, false);
+            assert!(
+                matches!(decision, HostControlDecision::Virtual(_)),
+                "{label} request was not virtualized while the source was absent: {request:02x?} -> {decision:?}"
+            );
+        }
+        state
+    }
+
     #[test]
     fn trackpad_service_uses_only_the_native_descriptor() {
         let record = service_record("Nexdesk Trackpad");
@@ -1473,39 +1562,59 @@ mod tests {
         );
     }
 
-    #[test]
-    fn recorded_macos_initialization_is_source_independent() {
-        let mut state = VirtualControlState::default();
-        let requests: &[&[u8]] = &[
-            &[0x53, 0xf1, 0x02, 0x01],
-            &[0x41, 0x90],
-            &[0x53, 0xff, 0x34],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0x01],
-            &[0x43, 0xf1],
-            &[0x53, 0xff, 0xe0],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0xdb],
-            &[0x43, 0xf1],
-            &[0x53, 0xff, 0x14],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0xc5],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0xbc],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0xb8],
-            &[0x43, 0xf0],
-            &[0x53, 0xff, 0xbb],
-            &[0x43, 0xf0],
-            &[0x53, 0xf2, 0x21, 0x01],
-        ];
+    #[tokio::test]
+    async fn recorded_host_startups_are_source_independent_and_isolated() {
+        let (macos, omarchy) = tokio::join!(
+            replay_source_absent("macOS", RECORDED_MACOS_STARTUP),
+            replay_source_absent("Omarchy", RECORDED_OMARCHY_STARTUP),
+        );
 
-        for request in requests {
-            assert!(
-                virtual_control_response(request, &mut state).is_some(),
-                "recorded macOS request requires a physical source: {request:02x?}"
-            );
-        }
+        assert_eq!(macos.selector, Some(0xbb));
+        assert_eq!(omarchy.selector, None);
+    }
+
+    #[tokio::test]
+    async fn duplicate_macos_initialization_remains_source_independent() {
+        let mut requests = RECORDED_MACOS_STARTUP.to_vec();
+        requests.extend_from_slice(RECORDED_MACOS_STARTUP);
+        let state = replay_source_absent("duplicate macOS", &requests).await;
+        assert_eq!(state.selector, Some(0xbb));
+    }
+
+    #[test]
+    fn source_sleep_and_reconnect_preserve_virtual_host_state() {
+        let mut state = VirtualControlState::default();
+        assert_eq!(
+            host_control_decision(&[0x53, 0xff, 0xbb], &mut state, false),
+            HostControlDecision::Virtual(vec![0x00])
+        );
+        assert_eq!(
+            host_control_decision(&[0x43, 0xaa], &mut state, false),
+            HostControlDecision::NotReady
+        );
+        assert_eq!(
+            host_control_decision(&[0x43, 0xaa], &mut state, true),
+            HostControlDecision::Physical
+        );
+        assert_eq!(
+            host_control_decision(&[0x43, 0xf0], &mut state, false),
+            HostControlDecision::Virtual(vec![
+                0xa3, 0xf0, 0xbb, 0x01, 0x00, 0x71, 0x08, 0x20, 0x00, 0x15, 0x05, 0x30, 0x00, 0x18,
+                0x03,
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_control_timeout_has_not_ready_cause() {
+        let (response_tx, response_rx) = oneshot::channel();
+        let failure = await_physical_response(response_rx, Duration::from_millis(1))
+            .await
+            .unwrap_err();
+        drop(response_tx);
+
+        assert_eq!(failure.cause, "physical-response-timeout");
+        assert_eq!(HID_NOT_READY_RESPONSE, [0x01]);
     }
 
     #[test]
