@@ -28,8 +28,16 @@ ssh "$HOST" "set -e
     ')
     test -n \"\$keyboard_hci\"
     test -n \"\$trackpad_hci\"
-    sudo busctl set-property org.bluez /org/bluez/\"\$keyboard_hci\" \
-        org.bluez.Adapter1 Powered b false
+    powered_off=0
+    for attempt in 1 2 3 4 5; do
+        if sudo busctl set-property org.bluez /org/bluez/\"\$keyboard_hci\" \
+            org.bluez.Adapter1 Powered b false; then
+            powered_off=1
+            break
+        fi
+        sleep 1
+    done
+    test \"\$powered_off\" = 1
     for peer in '$LEFT_HOST' '$RIGHT_HOST'; do
         device=/org/bluez/\"\$trackpad_hci\"/dev_\$(printf '%s' \"\$peer\" | tr : _)
         sudo busctl call org.bluez /org/bluez/\"\$trackpad_hci\" \
