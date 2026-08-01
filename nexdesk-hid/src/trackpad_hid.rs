@@ -490,12 +490,20 @@ async fn run_physical_connection(
     peer: &str,
 ) {
     let mut interrupt_buffer = [0_u8; 512];
+    let mut report_count = 0_u64;
     loop {
         tokio::select! {
             result = interrupt.recv(&mut interrupt_buffer) => match result {
                 Ok(0) => return,
                 Ok(length) => {
+                    report_count += 1;
                     let packet = interrupt_buffer[..length].to_vec();
+                    if should_log_report_count(report_count) {
+                        println!(
+                            "trackpad-source peer={peer} reports={report_count} report_id=0x{:02x} bytes={length}",
+                            packet.get(1).copied().unwrap_or_default()
+                        );
+                    }
                     if events.send(SourceEvent::Packet(packet)).is_err() {
                         return;
                     }
@@ -683,6 +691,7 @@ async fn handle_host_control(
         match tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_millis(250), response_rx).await
         {
             Ok(Ok(Ok(response))) => {
+                println!("trackpad-hid peer={peer} channel=control response={response:02x?}");
                 if socket.send(&response).await.is_err() {
                     break;
                 }
@@ -726,6 +735,7 @@ async fn handle_routed_interrupt(
         return;
     }
     let mut buffer = [0_u8; 512];
+    let mut sent_count = 0_u64;
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
@@ -745,11 +755,19 @@ async fn handle_routed_interrupt(
                         eprintln!("trackpad-hid peer={peer} channel=interrupt send_error={error}");
                         return;
                     }
+                    sent_count += 1;
+                    if should_log_report_count(sent_count) {
+                        println!("trackpad-hid peer={peer} channel=interrupt reports_sent={sent_count}");
+                    }
                 }
                 None => return,
             }
         }
     }
+}
+
+fn should_log_report_count(count: u64) -> bool {
+    count == 1 || count.is_multiple_of(256)
 }
 
 fn dispatch_packet(
@@ -882,6 +900,14 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn report_progress_logging_is_rate_limited() {
+        assert!(should_log_report_count(1));
+        assert!(!should_log_report_count(2));
+        assert!(should_log_report_count(256));
+        assert!(should_log_report_count(512));
     }
 
     #[test]
