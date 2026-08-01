@@ -17,7 +17,6 @@ const HCI_CHANNEL_MONITOR: u16 = 2;
 const HCI_DEVICE_NONE: u16 = u16::MAX;
 const MONITOR_OPCODE_EVENT: u16 = 3;
 const MONITOR_OPCODE_ACL_TX: u16 = 4;
-const MONITOR_OPCODE_ACL_RX: u16 = 5;
 const EVT_CONNECTION_COMPLETE: u8 = 0x03;
 const EVT_DISCONNECTION_COMPLETE: u8 = 0x05;
 const EVT_NUMBER_COMPLETED_PACKETS: u8 = 0x13;
@@ -25,8 +24,8 @@ const CLASSIC_ACL_LINK: u8 = 0x01;
 const HCI_HANDLE_MASK: u16 = 0x0fff;
 const SAMPLE_CHANNEL_CAPACITY: usize = 1024;
 const TELEMETRY_REPORT_INTERVAL: u64 = 256;
-const SOURCE_REPORT_MAX_AGE: Duration = Duration::from_secs(5);
-const SOURCE_REPORT_LIMIT: usize = 2048;
+const FORWARDED_REPORT_MAX_AGE: Duration = Duration::from_secs(5);
+const FORWARDED_REPORT_LIMIT: usize = 2048;
 const PENDING_PACKET_LIMIT: usize = 4096;
 
 #[repr(C)]
@@ -42,6 +41,35 @@ pub struct CompletionSample {
     pub source_to_tx: Duration,
     pub tx_to_completion: Duration,
     pub source_to_completion: Duration,
+}
+
+#[derive(Clone)]
+pub struct ForwardedReportRegistration {
+    sender: mpsc::UnboundedSender<ForwardedReport>,
+}
+
+impl ForwardedReportRegistration {
+    pub fn register(&self, peer: &str, report: &[u8], source_received_at: Instant) -> bool {
+        self.sender
+            .send(ForwardedReport {
+                peer: peer.to_owned(),
+                report: report.to_vec(),
+                source_received_at,
+            })
+            .is_ok()
+    }
+}
+
+pub struct CompletionMonitor {
+    pub samples: mpsc::Receiver<CompletionSample>,
+    pub forwarded_reports: ForwardedReportRegistration,
+}
+
+#[derive(Debug)]
+struct ForwardedReport {
+    peer: String,
+    report: Vec<u8>,
+    source_received_at: Instant,
 }
 
 #[derive(Debug)]
@@ -103,11 +131,10 @@ impl LatencyStats {
 
 struct CompletionTracker {
     adapter: String,
-    source_peer: String,
     host_peers: BTreeSet<String>,
     peers_by_handle: BTreeMap<u16, String>,
-    source_reports: BTreeMap<Vec<u8>, VecDeque<Instant>>,
-    source_report_count: usize,
+    forwarded_reports: BTreeMap<(String, Vec<u8>), VecDeque<Instant>>,
+    forwarded_report_count: usize,
     pending_by_handle: BTreeMap<u16, VecDeque<PendingPacket>>,
     stats_by_handle: BTreeMap<u16, LatencyStats>,
     samples: mpsc::Sender<CompletionSample>,
@@ -117,17 +144,15 @@ struct CompletionTracker {
 impl CompletionTracker {
     fn new(
         adapter: String,
-        source_peer: String,
         host_peers: BTreeSet<String>,
         samples: mpsc::Sender<CompletionSample>,
     ) -> Self {
         Self {
             adapter,
-            source_peer,
             host_peers,
             peers_by_handle: BTreeMap::new(),
-            source_reports: BTreeMap::new(),
-            source_report_count: 0,
+            forwarded_reports: BTreeMap::new(),
+            forwarded_report_count: 0,
             pending_by_handle: BTreeMap::new(),
             stats_by_handle: BTreeMap::new(),
             samples,
@@ -136,9 +161,7 @@ impl CompletionTracker {
     }
 
     fn seed(&mut self) {
-        let mut peers = self.host_peers.clone();
-        peers.insert(self.source_peer.clone());
-        for peer in peers {
+        for peer in self.host_peers.clone() {
             match hci_monitor::connection_snapshot(&self.adapter, &peer) {
                 Ok(Some(snapshot)) => {
                     self.peers_by_handle.insert(snapshot.handle, peer);
@@ -152,26 +175,25 @@ impl CompletionTracker {
         }
     }
 
-    fn observe_acl_rx(&mut self, packet: AclPacket<'_>, now: Instant) {
-        if self.peers_by_handle.get(&packet.handle) != Some(&self.source_peer) {
+    fn register_forwarded_report(&mut self, forwarded: ForwardedReport, now: Instant) {
+        if !self.host_peers.contains(&forwarded.peer)
+            || !forwarded.report.starts_with(&[0xa1, 0x31])
+        {
             return;
         }
-        let Some(report) = native_trackpad_report(packet.payload) else {
-            return;
-        };
-        self.prune_source_reports(now);
-        self.source_reports
-            .entry(report.to_vec())
+        self.prune_forwarded_reports(now);
+        self.forwarded_reports
+            .entry((forwarded.peer, forwarded.report))
             .or_default()
-            .push_back(now);
-        self.source_report_count += 1;
-        if self.source_report_count > SOURCE_REPORT_LIMIT {
+            .push_back(forwarded.source_received_at);
+        self.forwarded_report_count += 1;
+        if self.forwarded_report_count > FORWARDED_REPORT_LIMIT {
             diagnostics::error(format!(
-                "bluetooth-acl-monitor adapter={} state=source-correlation-reset queued_reports={} limit={SOURCE_REPORT_LIMIT}",
-                self.adapter, self.source_report_count
+                "bluetooth-acl-monitor adapter={} state=forwarding-correlation-reset queued_reports={} limit={FORWARDED_REPORT_LIMIT}",
+                self.adapter, self.forwarded_report_count
             ));
-            self.source_reports.clear();
-            self.source_report_count = 0;
+            self.forwarded_reports.clear();
+            self.forwarded_report_count = 0;
         }
     }
 
@@ -183,7 +205,7 @@ impl CompletionTracker {
             return;
         }
         let source_received_at = native_trackpad_report(packet.payload)
-            .and_then(|report| self.match_source_report(report, now));
+            .and_then(|report| self.match_forwarded_report(&peer, report, now));
         let pending = self.pending_by_handle.entry(packet.handle).or_default();
         pending.push_back(PendingPacket {
             transmitted_at: now,
@@ -258,7 +280,8 @@ impl CompletionTracker {
     }
 
     fn observe_connection(&mut self, handle: u16, peer: String) {
-        if peer == self.source_peer || self.host_peers.contains(&peer) {
+        if self.host_peers.contains(&peer) {
+            self.clear_forwarded_reports(&peer);
             self.peers_by_handle.insert(handle, peer);
             self.pending_by_handle.remove(&handle);
             self.stats_by_handle.remove(&handle);
@@ -266,33 +289,47 @@ impl CompletionTracker {
     }
 
     fn observe_disconnection(&mut self, handle: u16) {
-        self.peers_by_handle.remove(&handle);
+        if let Some(peer) = self.peers_by_handle.remove(&handle) {
+            self.clear_forwarded_reports(&peer);
+        }
         self.pending_by_handle.remove(&handle);
         self.stats_by_handle.remove(&handle);
     }
 
-    fn match_source_report(&mut self, report: &[u8], now: Instant) -> Option<Instant> {
-        self.prune_source_reports(now);
-        let queue = self.source_reports.get_mut(report)?;
+    fn clear_forwarded_reports(&mut self, peer: &str) {
+        self.forwarded_reports
+            .retain(|(registered_peer, _), _| registered_peer != peer);
+        self.forwarded_report_count = self.forwarded_reports.values().map(VecDeque::len).sum();
+    }
+
+    fn match_forwarded_report(
+        &mut self,
+        peer: &str,
+        report: &[u8],
+        now: Instant,
+    ) -> Option<Instant> {
+        self.prune_forwarded_reports(now);
+        let key = (peer.to_owned(), report.to_vec());
+        let queue = self.forwarded_reports.get_mut(&key)?;
         let received_at = queue.pop_front();
         if received_at.is_some() {
-            self.source_report_count = self.source_report_count.saturating_sub(1);
+            self.forwarded_report_count = self.forwarded_report_count.saturating_sub(1);
         }
         if queue.is_empty() {
-            self.source_reports.remove(report);
+            self.forwarded_reports.remove(&key);
         }
         received_at
     }
 
-    fn prune_source_reports(&mut self, now: Instant) {
-        let cutoff = now.checked_sub(SOURCE_REPORT_MAX_AGE).unwrap_or(now);
-        self.source_reports.retain(|_, reports| {
+    fn prune_forwarded_reports(&mut self, now: Instant) {
+        let cutoff = now.checked_sub(FORWARDED_REPORT_MAX_AGE).unwrap_or(now);
+        self.forwarded_reports.retain(|_, reports| {
             while reports
                 .front()
                 .is_some_and(|received_at| *received_at < cutoff)
             {
                 reports.pop_front();
-                self.source_report_count = self.source_report_count.saturating_sub(1);
+                self.forwarded_report_count = self.forwarded_report_count.saturating_sub(1);
             }
             !reports.is_empty()
         });
@@ -305,12 +342,9 @@ struct AclPacket<'a> {
     payload: &'a [u8],
 }
 
-pub fn start(
-    adapter: &str,
-    source_peer: String,
-    host_peers: Vec<String>,
-) -> mpsc::Receiver<CompletionSample> {
+pub fn start(adapter: &str, host_peers: Vec<String>) -> CompletionMonitor {
     let (samples_tx, samples_rx) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
+    let (forwarded_tx, forwarded_rx) = mpsc::unbounded_channel();
     let adapter = adapter.to_owned();
     let thread_adapter = adapter.clone();
     let initial = open_monitor_socket();
@@ -319,9 +353,9 @@ pub fn start(
         .spawn(move || {
             monitor_forever(
                 thread_adapter,
-                source_peer,
                 host_peers.into_iter().collect(),
                 samples_tx,
+                forwarded_rx,
                 initial,
             )
         })
@@ -330,14 +364,19 @@ pub fn start(
             "bluetooth-acl-monitor adapter={adapter} state=unavailable error={error:?}"
         ));
     }
-    samples_rx
+    CompletionMonitor {
+        samples: samples_rx,
+        forwarded_reports: ForwardedReportRegistration {
+            sender: forwarded_tx,
+        },
+    }
 }
 
 fn monitor_forever(
     adapter: String,
-    source_peer: String,
     host_peers: BTreeSet<String>,
     samples: mpsc::Sender<CompletionSample>,
+    mut forwarded_reports: mpsc::UnboundedReceiver<ForwardedReport>,
     mut monitor: io::Result<OwnedFd>,
 ) {
     let index = match adapter_index(&adapter) {
@@ -352,17 +391,15 @@ fn monitor_forever(
     loop {
         match monitor {
             Ok(socket) => {
-                let mut tracker = CompletionTracker::new(
-                    adapter.clone(),
-                    source_peer.clone(),
-                    host_peers.clone(),
-                    samples.clone(),
-                );
+                let mut tracker =
+                    CompletionTracker::new(adapter.clone(), host_peers.clone(), samples.clone());
                 tracker.seed();
                 diagnostics::event(format!(
                     "bluetooth-acl-monitor adapter={adapter} state=active source=hci-monitor-channel"
                 ));
-                if let Err(error) = receive_monitor_packets(&socket, index, &mut tracker) {
+                if let Err(error) =
+                    receive_monitor_packets(&socket, index, &mut tracker, &mut forwarded_reports)
+                {
                     diagnostics::error(format!(
                         "bluetooth-acl-monitor adapter={adapter} state=retry error={error:?}"
                     ));
@@ -424,6 +461,7 @@ fn receive_monitor_packets(
     socket: &OwnedFd,
     adapter_index: u16,
     tracker: &mut CompletionTracker,
+    forwarded_reports: &mut mpsc::UnboundedReceiver<ForwardedReport>,
 ) -> io::Result<()> {
     let mut buffer = [0_u8; 4096];
     loop {
@@ -448,6 +486,10 @@ fn receive_monitor_packets(
                 "HCI monitor channel closed",
             ));
         }
+        let now = Instant::now();
+        while let Ok(forwarded) = forwarded_reports.try_recv() {
+            tracker.register_forwarded_report(forwarded, now);
+        }
         let packet = &buffer[..length as usize];
         let (opcode, index, data) = match parse_monitor_packet(packet) {
             Ok(record) => record,
@@ -462,15 +504,7 @@ fn receive_monitor_packets(
         if index != adapter_index {
             continue;
         }
-        let now = Instant::now();
         match opcode {
-            MONITOR_OPCODE_ACL_RX => match parse_acl_packet(data) {
-                Ok(packet) => tracker.observe_acl_rx(packet, now),
-                Err(error) => diagnostics::error(format!(
-                    "bluetooth-acl-monitor adapter={} direction=rx state=malformed-acl error={error}",
-                    tracker.adapter
-                )),
-            },
             MONITOR_OPCODE_ACL_TX => match parse_acl_packet(data) {
                 Ok(packet) => tracker.observe_acl_tx(packet, now),
                 Err(error) => diagnostics::error(format!(
@@ -635,11 +669,9 @@ mod tests {
         let (tx, rx) = mpsc::channel(16);
         let mut tracker = CompletionTracker::new(
             "hci1".to_owned(),
-            "00:81:2A:90:96:9A".to_owned(),
             ["68:5E:DD:55:7F:56".to_owned()].into_iter().collect(),
             tx,
         );
-        tracker.observe_connection(12, "00:81:2A:90:96:9A".to_owned());
         tracker.observe_connection(3, "68:5E:DD:55:7F:56".to_owned());
         (tracker, rx)
     }
@@ -660,12 +692,17 @@ mod tests {
     }
 
     #[test]
-    fn correlates_source_report_through_unrelated_acl_completion() {
+    fn correlates_forwarded_report_through_unrelated_acl_completion() {
         let (mut tracker, mut samples) = tracker();
         let started = Instant::now();
-        let source_bytes = acl_packet(12, &[0xa1, 0x31, 0x44]);
-        let source = parse_acl_packet(&source_bytes).unwrap();
-        tracker.observe_acl_rx(source, started);
+        tracker.register_forwarded_report(
+            ForwardedReport {
+                peer: "68:5E:DD:55:7F:56".to_owned(),
+                report: vec![0xa1, 0x31, 0x44],
+                source_received_at: started,
+            },
+            started,
+        );
 
         let unrelated_bytes = acl_packet(3, &[0x00]);
         let unrelated = parse_acl_packet(&unrelated_bytes).unwrap();
@@ -684,13 +721,60 @@ mod tests {
     }
 
     #[test]
-    fn does_not_measure_unmatched_synthetic_release() {
+    fn ignored_source_frames_do_not_skew_a_later_forwarded_match() {
+        let (mut tracker, mut samples) = tracker();
+        let started = Instant::now();
+        tracker.register_forwarded_report(
+            ForwardedReport {
+                peer: "68:5E:DD:55:7F:56".to_owned(),
+                report: vec![0xa1, 0x31, 0x44],
+                source_received_at: started + Duration::from_millis(20),
+            },
+            started + Duration::from_millis(20),
+        );
+        let forwarded_bytes = acl_packet(3, &[0xa1, 0x31, 0x44]);
+        tracker.observe_acl_tx(
+            parse_acl_packet(&forwarded_bytes).unwrap(),
+            started + Duration::from_millis(30),
+        );
+        tracker.observe_completions(3, 1, started + Duration::from_millis(40));
+
+        let sample = samples.try_recv().unwrap();
+        assert_eq!(sample.source_to_tx, Duration::from_millis(10));
+        assert_eq!(sample.source_to_completion, Duration::from_millis(20));
+    }
+
+    #[test]
+    fn does_not_measure_unregistered_synthetic_release() {
         let (mut tracker, mut samples) = tracker();
         let started = Instant::now();
         let release_bytes = acl_packet(3, &[0xa1, 0x31, 0, 0, 0]);
         let release = parse_acl_packet(&release_bytes).unwrap();
         tracker.observe_acl_tx(release, started);
         tracker.observe_completions(3, 1, started + Duration::from_millis(20));
+        assert!(samples.try_recv().is_err());
+    }
+
+    #[test]
+    fn registered_reports_do_not_cross_a_host_reconnect() {
+        let (mut tracker, mut samples) = tracker();
+        let started = Instant::now();
+        tracker.register_forwarded_report(
+            ForwardedReport {
+                peer: "68:5E:DD:55:7F:56".to_owned(),
+                report: vec![0xa1, 0x31, 0x44],
+                source_received_at: started,
+            },
+            started,
+        );
+        tracker.observe_disconnection(3);
+        tracker.observe_connection(4, "68:5E:DD:55:7F:56".to_owned());
+        let forwarded_bytes = acl_packet(4, &[0xa1, 0x31, 0x44]);
+        tracker.observe_acl_tx(
+            parse_acl_packet(&forwarded_bytes).unwrap(),
+            started + Duration::from_millis(10),
+        );
+        tracker.observe_completions(4, 1, started + Duration::from_millis(20));
         assert!(samples.try_recv().is_err());
     }
 

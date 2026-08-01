@@ -76,10 +76,9 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .wrap_err("failed to connect to BlueZ")?;
     let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
     crate::hci_monitor::start(&adapter_name);
-    let acl_completion_rx = routing.as_ref().map(|routing| {
+    let acl_completion_monitor = routing.as_ref().map(|routing| {
         crate::hci_latency::start(
             &adapter_name,
-            routing.trackpad.to_string(),
             routing
                 .destinations
                 .iter()
@@ -184,7 +183,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
             &adapter_name,
             address,
             routing,
-            acl_completion_rx.expect("routed Trackpad requires ACL completion telemetry"),
+            acl_completion_monitor.expect("routed Trackpad requires ACL completion telemetry"),
         )
         .await?;
     } else {
@@ -263,13 +262,23 @@ type PhysicalSender = mpsc::Sender<PhysicalRequest>;
 struct RoutedPacket {
     bytes: Vec<u8>,
     received_at: Instant,
+    measure_completion: bool,
 }
 
 impl RoutedPacket {
-    fn now(bytes: Vec<u8>) -> Self {
+    fn source(bytes: Vec<u8>) -> Self {
         Self {
             bytes,
             received_at: Instant::now(),
+            measure_completion: true,
+        }
+    }
+
+    fn synthetic(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            received_at: Instant::now(),
+            measure_completion: false,
         }
     }
 }
@@ -380,6 +389,7 @@ struct OutboundHostOptions {
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     source_rx: watch::Receiver<Option<PhysicalSender>>,
     recovery_rx: watch::Receiver<u64>,
+    forwarded_reports: crate::hci_latency::ForwardedReportRegistration,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -390,8 +400,10 @@ async fn serve_routing_loop(
     adapter_name: &str,
     local_address: Address,
     options: RoutingOptions,
-    mut acl_completion_rx: mpsc::Receiver<crate::hci_latency::CompletionSample>,
+    acl_completion_monitor: crate::hci_latency::CompletionMonitor,
 ) -> Result<()> {
+    let mut acl_completion_rx = acl_completion_monitor.samples;
+    let forwarded_reports = acl_completion_monitor.forwarded_reports;
     let destinations = destination_map(&options.destinations)?;
     let remote_addresses = destinations
         .values()
@@ -423,6 +435,7 @@ async fn serve_routing_loop(
             peer_events: peer_event_tx.clone(),
             source_rx: source_rx.clone(),
             recovery_rx,
+            forwarded_reports: forwarded_reports.clone(),
             connection_gate: connection_gate.clone(),
         }));
     }
@@ -471,8 +484,17 @@ async fn serve_routing_loop(
                     let (packet_tx, packet_rx) = mpsc::unbounded_channel();
                     peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
                     let disconnected_tx = peer_event_tx.clone();
+                    let registrations = forwarded_reports.clone();
                     tokio::spawn(async move {
-                        handle_routed_interrupt(socket, peer.clone(), packet_rx, id, "inbound").await;
+                        handle_routed_interrupt(
+                            socket,
+                            peer.clone(),
+                            packet_rx,
+                            registrations,
+                            id,
+                            "inbound",
+                        )
+                        .await;
                         let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
                     });
                 }
@@ -499,7 +521,7 @@ async fn serve_routing_loop(
                         dispatch_packet(
                             &mut peers,
                             address,
-                            RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
+                            RoutedPacket::synthetic(TRACKPAD_RELEASE_PACKET.to_vec()),
                             "physical-disconnect",
                         );
                     }
@@ -534,7 +556,7 @@ async fn serve_routing_loop(
                             dispatch_packet(
                                 &mut peers,
                                 address,
-                                RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
+                                RoutedPacket::synthetic(TRACKPAD_RELEASE_PACKET.to_vec()),
                                 "handoff-release",
                             );
                         }
@@ -543,7 +565,7 @@ async fn serve_routing_loop(
                             dispatch_packet(
                                 &mut peers,
                                 address,
-                                RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
+                                RoutedPacket::synthetic(TRACKPAD_RELEASE_PACKET.to_vec()),
                                 "handoff-initialize",
                             );
                         }
@@ -896,7 +918,7 @@ async fn run_physical_connection(
                     Ok(length) => {
                         lifecycle.received(length);
                         report_count += 1;
-                        let packet = RoutedPacket::now(interrupt_buffer[..length].to_vec());
+                        let packet = RoutedPacket::source(interrupt_buffer[..length].to_vec());
                         let report_id = packet.bytes.get(1).copied().unwrap_or_default();
                         let should_log = observed_report_ids.insert(report_id)
                             || should_log_report_count(report_count);
@@ -1044,6 +1066,7 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
         peer_events,
         source_rx,
         mut recovery_rx,
+        forwarded_reports,
         connection_gate,
     } = options;
     let peer = remote_address.to_string();
@@ -1114,7 +1137,14 @@ async fn maintain_outbound_host(options: OutboundHostOptions) {
                 println!("trackpad-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=connected");
                 let session_end = tokio::select! {
                     exit = handle_host_control(control, peer.clone(), source_rx.clone(), id, "outbound") => HostSessionEnd::Channel("control", exit),
-                    exit = handle_routed_interrupt(interrupt, peer.clone(), packet_rx, id, "outbound") => HostSessionEnd::Channel("interrupt", exit),
+                    exit = handle_routed_interrupt(
+                        interrupt,
+                        peer.clone(),
+                        packet_rx,
+                        forwarded_reports.clone(),
+                        id,
+                        "outbound",
+                    ) => HostSessionEnd::Channel("interrupt", exit),
                     result = recovery_rx.changed() => {
                         if result.is_err() {
                             return;
@@ -1472,6 +1502,7 @@ async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
     mut packets: mpsc::UnboundedReceiver<RoutedPacket>,
+    forwarded_reports: crate::hci_latency::ForwardedReportRegistration,
     session_id: u64,
     direction: &'static str,
 ) -> ChannelExit {
@@ -1490,6 +1521,7 @@ async fn handle_routed_interrupt(
     let mut buffer = [0_u8; 512];
     let mut sent_count = 0_u64;
     let mut latency = ForwardLatencyStats::default();
+    let mut completion_registration_open = true;
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
@@ -1507,6 +1539,15 @@ async fn handle_routed_interrupt(
             },
             packet = packets.recv() => match packet {
                 Some(packet) => {
+                    if packet.measure_completion
+                        && completion_registration_open
+                        && !forwarded_reports.register(&peer, &packet.bytes, packet.received_at)
+                    {
+                        completion_registration_open = false;
+                        crate::diagnostics::error(format!(
+                            "bluetooth-acl-monitor peer={peer} state=forwarding-registration-closed"
+                        ));
+                    }
                     let send_started = Instant::now();
                     let queue_delay = send_started.saturating_duration_since(packet.received_at);
                     if let Err(error) = socket.send(&packet.bytes).await {
