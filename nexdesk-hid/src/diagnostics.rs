@@ -69,6 +69,9 @@ fn record(message: &str, stderr: bool) {
 struct EventLog {
     path: PathBuf,
     file: File,
+    max_bytes: u64,
+    archives: usize,
+    written_bytes: u64,
 }
 
 impl EventLog {
@@ -80,9 +83,13 @@ impl EventLog {
             rotate(path, archives)?;
         }
         let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let written_bytes = file.metadata()?.len();
         Ok(Self {
             path: path.to_owned(),
             file,
+            max_bytes,
+            archives,
+            written_bytes,
         })
     }
 
@@ -91,8 +98,21 @@ impl EventLog {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
-        writeln!(self.file, "timestamp_unix_ms={timestamp_ms} {message}")?;
-        self.file.flush()
+        let record = format!("timestamp_unix_ms={timestamp_ms} {message}\n");
+        let record_bytes = record.len() as u64;
+        if self.written_bytes > 0 && self.written_bytes + record_bytes > self.max_bytes {
+            self.file.flush()?;
+            rotate(&self.path, self.archives)?;
+            self.file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.written_bytes = 0;
+        }
+        self.file.write_all(record.as_bytes())?;
+        self.file.flush()?;
+        self.written_bytes += record_bytes;
+        Ok(())
     }
 }
 
@@ -168,6 +188,23 @@ mod tests {
             fs::read_to_string(archive_path(&path, 2)).unwrap(),
             "old-one"
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn event_log_rotates_while_the_process_is_running() {
+        let directory = test_directory("runtime-rotation");
+        let path = directory.join("events.log");
+        let _ = fs::remove_dir_all(&directory);
+        let mut log = EventLog::open(&path, 100, 2).unwrap();
+
+        log.write(&"first".repeat(20)).unwrap();
+        log.write("second-active").unwrap();
+
+        assert!(fs::read_to_string(&path).unwrap().contains("second-active"));
+        assert!(fs::read_to_string(archive_path(&path, 1))
+            .unwrap()
+            .contains("firstfirst"));
         fs::remove_dir_all(directory).unwrap();
     }
 }
