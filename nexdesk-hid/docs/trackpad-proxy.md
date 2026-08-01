@@ -36,6 +36,13 @@ Every host control handler submits requests to one serialized physical-control b
 
 The keyboard uses a different Bluetooth controller and address. BlueZ's global SDP registry is enabled only during explicit, isolated pairing windows so the keyboard and trackpad descriptors cannot contaminate each other's host cache entries.
 
+## Confirmed observations
+
+- Direct L2CAP capture preserves native report `0x31`; observed frames were 14 to 23 bytes during touch activity.
+- The proxy forwarded hundreds of native reports to the selected host without affecting keyboard routing.
+- Host control transactions received matching physical responses, including report `0x90` and the macOS `FF 90`/`F0` exchange.
+- A custom PnP SDP record does not override BlueZ's built-in Device ID record. Without an isolated Device ID override, Linux enumerates the proxy as `1D6B:0246`, binds `hid-generic`, and ignores native report `0x31` instead of binding `hid_magicmouse` as `004C:0265`.
+
 ## Experimental questions
 
 Before production use, capture and classify:

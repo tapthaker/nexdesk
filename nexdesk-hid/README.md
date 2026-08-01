@@ -71,7 +71,7 @@ Install the unit without starting it:
 NEXDESK_ROUTER_HOST=nexdesk-pi scripts/install-trackpad-service.sh
 ```
 
-Pairing one identity temporarily powers off the other controller because BlueZ's SDP registry is global:
+Pairing one identity temporarily powers off the other controller because BlueZ's SDP and built-in Device ID records are global. During the isolated Trackpad window, the scripts temporarily advertise Apple's `004C:0265:0318` Device ID; afterward they restore the normal BlueZ identity before keyboard routing resumes:
 
 ```bash
 NEXDESK_ROUTER_HOST=nexdesk-pi scripts/open-trackpad-pairing.sh

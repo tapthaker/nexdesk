@@ -14,6 +14,8 @@ fi
 ssh "$HOST" "set -e
     sudo systemctl stop nexdesk-trackpad.service nexdesk-hid.service \
         nexdesk-trackpad-pairing.service nexdesk-hid-pairing.service 2>/dev/null || true
+    sudo /usr/local/libexec/nexdesk-bluez-device-id trackpad
+    sudo systemctl restart bluetooth.service
     keyboard_hci=\$(btmgmt info | awk -v target='$KEYBOARD_ADAPTER' '
         /^hci[0-9]+:/ { sub(/:/, \"\", \$1); hci=\$1 }
         /^[[:space:]]+addr / && \$2 == target { print hci; exit }
@@ -25,6 +27,6 @@ ssh "$HOST" "set -e
         /usr/local/bin/nexdesk-hid trackpad-server --adapter '$TRACKPAD_ADAPTER' \
         --pairing-seconds '$PAIRING_SECONDS'"
 
-printf 'Opened isolated Nexdesk Trackpad pairing on %s for %s seconds.\n' \
+printf 'Opened isolated Apple-identified Nexdesk Trackpad pairing on %s for %s seconds.\n' \
     "$HOST" "$PAIRING_SECONDS"
 printf 'Keyboard routing is paused until scripts/resume-hid-routing.sh runs.\n'

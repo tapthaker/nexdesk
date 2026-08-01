@@ -7,11 +7,16 @@ CRATE_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 scp "$CRATE_DIR/systemd/nexdesk-trackpad.service" \
     "$HOST:/tmp/nexdesk-trackpad.service"
+scp "$CRATE_DIR/scripts/bluez-device-id.sh" \
+    "$HOST:/tmp/nexdesk-bluez-device-id"
 ssh "$HOST" 'set -e
     sudo systemctl stop nexdesk-trackpad.service 2>/dev/null || true
     sudo install -m 0644 /tmp/nexdesk-trackpad.service \
         /etc/systemd/system/nexdesk-trackpad.service
-    rm -f /tmp/nexdesk-trackpad.service
+    sudo install -d -m 0755 /usr/local/libexec
+    sudo install -m 0755 /tmp/nexdesk-bluez-device-id \
+        /usr/local/libexec/nexdesk-bluez-device-id
+    rm -f /tmp/nexdesk-trackpad.service /tmp/nexdesk-bluez-device-id
     sudo systemctl daemon-reload'
 
 printf 'Installed nexdesk-trackpad.service on %s without starting it.\n' "$HOST"
