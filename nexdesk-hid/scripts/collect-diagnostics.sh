@@ -25,9 +25,9 @@ printf 'bluez='; bluetoothd --version 2>/dev/null || true
 printf 'binary_sha256='; sha256sum /usr/local/bin/nexdesk-hid 2>/dev/null | awk '{print $1}'
 
 section services
-systemctl status nexdesk-hid.service nexdesk-trackpad.service bluetooth.service \
-    --no-pager -l 2>&1 || true
-systemctl show nexdesk-hid.service nexdesk-trackpad.service \
+systemctl status nexdesk-hid.service nexdesk-trackpad.service \
+    nexdesk-lan-only.service bluetooth.service --no-pager -l 2>&1 || true
+systemctl show nexdesk-hid.service nexdesk-trackpad.service nexdesk-lan-only.service \
     -p Id -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp \
     -p ExecMainStatus -p Result 2>&1 || true
 
@@ -66,7 +66,15 @@ lsusb -t 2>&1 || true
 
 section network
 ip -br address 2>&1 || true
-ip route 2>&1 || true
+printf '%s\n' '--- IPv4 policy rules ---'
+ip -4 rule show 2>&1 || true
+printf '%s\n' '--- IPv6 policy rules ---'
+ip -6 rule show 2>&1 || true
+printf '%s\n' '--- IPv4 routes ---'
+ip -4 route show 2>&1 || true
+printf '%s\n' '--- IPv6 routes ---'
+ip -6 route show 2>&1 || true
+printf 'lan_only_marker='; if [ -e /run/nexdesk-lan-only.enabled ]; then printf 'present\n'; else printf 'absent\n'; fi
 rfkill list 2>&1 || true
 
 section storage
@@ -76,7 +84,7 @@ journalctl --disk-usage 2>&1 || true
 REMOTE
 
 ssh "$HOST" \
-    'sudo journalctl -b -u nexdesk-hid.service -u nexdesk-trackpad.service -u bluetooth.service --no-pager --output=short-iso-precise' \
+    'sudo journalctl -b -u nexdesk-hid.service -u nexdesk-trackpad.service -u nexdesk-lan-only.service -u bluetooth.service --no-pager --output=short-iso-precise' \
     >"$TMP_DIR/services-current-boot.log" 2>&1 || true
 ssh "$HOST" \
     'sudo journalctl -b -k --no-pager --output=short-iso-precise | grep -Ei "Bluetooth|hci[0-9]|btusb|hci_uart"' \
