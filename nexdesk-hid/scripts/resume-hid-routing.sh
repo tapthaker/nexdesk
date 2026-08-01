@@ -15,7 +15,7 @@ fi
 
 ssh "$HOST" "set -e
     sudo systemctl stop nexdesk-trackpad-pairing.service nexdesk-hid-pairing.service 2>/dev/null || true
-    sudo /usr/local/libexec/nexdesk-bluez-device-id restore
+    sudo /usr/local/libexec/nexdesk-bluez-device-id runtime
     sudo systemctl restart bluetooth.service
     keyboard_hci=\$(btmgmt info | awk -v target='$KEYBOARD_ADAPTER' '
         /^hci[0-9]+:/ { sub(/:/, \"\", \$1); hci=\$1 }

@@ -42,6 +42,7 @@ The keyboard uses a different Bluetooth controller and address. BlueZ's global S
 - The proxy forwarded hundreds of native reports to the selected host without affecting keyboard routing.
 - Host control transactions received matching physical responses, including report `0x90` and the macOS `FF 90`/`F0` exchange.
 - A custom PnP SDP record does not override BlueZ's built-in Device ID record. Without an isolated Device ID override, Linux enumerates the proxy as `1D6B:0246`, binds `hid-generic`, and ignores native report `0x31` instead of binding `hid_magicmouse` as `004C:0265`.
+- BlueZ's built-in Device ID is queried again on reconnect, not only pairing. Runtime therefore uses `DeviceID = false`; each identity advertises its own PnP metadata only in its isolated pairing window.
 
 ## Experimental questions
 
