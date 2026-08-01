@@ -414,6 +414,8 @@ async fn serve_routing_loop(
 
     let mut peers = BTreeMap::new();
     let mut acl_completion_monitor_open = true;
+    let backlog_clock = Instant::now();
+    let mut backlog_detector = crate::backlog::Detector::new(Duration::ZERO);
     let mut route_poll = tokio::time::interval(ROUTE_POLL_INTERVAL);
     route_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -482,11 +484,24 @@ async fn serve_routing_loop(
                 None => bail!("physical trackpad connection manager stopped unexpectedly"),
             },
             sample = acl_completion_rx.recv(), if acl_completion_monitor_open => {
-                if sample.is_none() {
-                    acl_completion_monitor_open = false;
-                    crate::diagnostics::error(
-                        "bluetooth-acl-monitor state=stopped cause=sample-channel-closed"
-                    );
+                match sample {
+                    Some(sample) => {
+                        if let Some(selected_peer) = destinations.get(&selected) {
+                            if let Some(assessment) = backlog_detector.observe(
+                                &sample,
+                                selected_peer,
+                                backlog_clock.elapsed(),
+                            ) {
+                                log_backlog_assessment(assessment);
+                            }
+                        }
+                    }
+                    None => {
+                        acl_completion_monitor_open = false;
+                        crate::diagnostics::error(
+                            "bluetooth-acl-monitor state=stopped cause=sample-channel-closed"
+                        );
+                    }
                 }
             }
             _ = route_poll.tick() => {
@@ -522,6 +537,31 @@ async fn serve_routing_loop(
                 return Ok(());
             }
         }
+    }
+}
+
+fn log_backlog_assessment(assessment: crate::backlog::Assessment) {
+    let (state, action, metrics) = match assessment {
+        crate::backlog::Assessment::Suspected(metrics) => {
+            ("suspected", "continue-observation", metrics)
+        }
+        crate::backlog::Assessment::Cleared(metrics) => ("cleared", "none", metrics),
+        crate::backlog::Assessment::Detected(metrics) => ("detected", "observe-only", metrics),
+    };
+    let message = format!(
+        "trackpad-backlog peer={} state={state} action={action} samples={} consecutive_severe_windows={} latency_us p50={} p95={} p99={} max={}",
+        metrics.peer,
+        metrics.samples,
+        metrics.consecutive_severe_windows,
+        duration_us(metrics.p50),
+        duration_us(metrics.p95),
+        duration_us(metrics.p99),
+        duration_us(metrics.maximum),
+    );
+    if state == "detected" {
+        crate::diagnostics::error(message);
+    } else {
+        crate::diagnostics::event(message);
     }
 }
 

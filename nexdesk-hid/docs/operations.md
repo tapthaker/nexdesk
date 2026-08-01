@@ -89,6 +89,8 @@ Keep the physical source and both host interrupt sockets force-active. Do not re
 
 The Trackpad process also measures the controller path through Linux's passive HCI monitor channel. Records beginning with `bluetooth-acl` correlate physical `0x31` reception, destination ACL submission, and controller completion while omitting report payloads. `source_to_tx` identifies kernel/L2CAP queuing; `tx_to_completion` identifies controller/radio delay; `total` covers both. This telemetry observes traffic only and does not change HCI flow control.
 
+Backlog detection evaluates only the selected host and resets partial evidence across route changes or a two-second report gap. It requires two consecutive 64-report windows with total p95 of at least `350 ms`; one severe window is logged as `trackpad-backlog state=suspected`, and a following healthy window clears the suspicion. A 30-second process-start grace period avoids stale completion correlation, and a ten-minute incident cooldown prevents recovery loops. These values separate the captured post-reconnect windows, whose p95 remained below `290 ms`, from the stale Mac ACL windows, which repeatedly measured `395-1051 ms` p95.
+
 ## Safe SliceMK bond recovery
 
 Do not re-pair a healthy SliceMK. First collect evidence if it stops reconnecting:
