@@ -89,7 +89,7 @@ The persistent trackpad route uses the UB500 `6C:4C:BC:B5:44:FE`, physical A1535
 
 The Trackpad unit wants and starts after the keyboard router, but does not require its continuous lifetime. Restarting the keyboard therefore cannot tear down healthy Trackpad source or host channels; the Trackpad temporarily retains its previous selection while the route-state file is republished. Host-facing channels connect without waiting for the physical Trackpad, using the virtualized control plane while the source sleeps. The router verifies every completed host ACL through the kernel and disconnects a local Peripheral role before retrying outbound, so only UB500-Central host sessions enter the data plane. Physical reconnects race incoming wake channels against both the Pi's outbound attempt and its retry backoff; a complete inbound control/interrupt pair wins immediately and cancels the stale wait instead of waiting for a PSM timeout or retry interval.
 
-See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/data-plane invariants, unresolved protocol questions, and acceptance gates.
+See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/data-plane invariants and acceptance gates. See [`docs/operations.md`](docs/operations.md) for the permanent split-radio topology, measured latency, safe single-profile SliceMK bond recovery, and reboot verification checklist.
 
 ## Stability diagnostics
 
