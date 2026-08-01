@@ -515,7 +515,7 @@ async fn serve_routing_loop(
                                 selected_peer,
                                 backlog_clock.elapsed(),
                             ) {
-                                handle_backlog_assessment(assessment, &host_recoveries);
+                                handle_backlog_assessment(assessment);
                             }
                         }
                     }
@@ -563,10 +563,7 @@ async fn serve_routing_loop(
     }
 }
 
-fn handle_backlog_assessment(
-    assessment: crate::backlog::Assessment,
-    host_recoveries: &BTreeMap<String, watch::Sender<u64>>,
-) {
+fn handle_backlog_assessment(assessment: crate::backlog::Assessment) {
     match assessment {
         crate::backlog::Assessment::Suspected(metrics) => {
             log_backlog_metrics("suspected", "continue-observation", &metrics, false);
@@ -576,14 +573,7 @@ fn handle_backlog_assessment(
         }
         crate::backlog::Assessment::Detected(metrics) => {
             log_backlog_metrics("detected", "capture-evidence", &metrics, true);
-            let Some(recovery) = host_recoveries.get(&metrics.peer).cloned() else {
-                crate::diagnostics::error(format!(
-                    "trackpad-backlog peer={} state=recovery-deferred cause=host-manager-unavailable",
-                    metrics.peer
-                ));
-                return;
-            };
-            tokio::spawn(prepare_backlog_recovery(metrics, recovery));
+            tokio::spawn(prepare_backlog_incident(metrics));
         }
     }
 }
@@ -611,19 +601,15 @@ fn log_backlog_metrics(
     }
 }
 
-async fn prepare_backlog_recovery(
-    metrics: crate::backlog::WindowMetrics,
-    recovery: watch::Sender<u64>,
-) {
+async fn prepare_backlog_incident(metrics: crate::backlog::WindowMetrics) {
     match capture_backlog_evidence(&metrics).await {
         Ok(evidence) => {
             crate::diagnostics::event(format!(
                 "trackpad-backlog peer={} state=evidence-verified {evidence}",
                 metrics.peer
             ));
-            signal_backlog_recovery(&recovery);
-            crate::diagnostics::event(format!(
-                "trackpad-backlog peer={} state=recovery-requested action=targeted-acl-reconnect",
+            crate::diagnostics::error(format!(
+                "trackpad-backlog peer={} state=recovery-deferred action=none cause=no-safe-nondisruptive-queue-purge",
                 metrics.peer
             ));
         }
@@ -669,10 +655,6 @@ fn backlog_evidence_args(metrics: &crate::backlog::WindowMetrics) -> [String; 7]
         duration_us(metrics.maximum).to_string(),
         metrics.consecutive_severe_windows.to_string(),
     ]
-}
-
-fn signal_backlog_recovery(recovery: &watch::Sender<u64>) {
-    recovery.send_modify(|generation| *generation = generation.wrapping_add(1));
 }
 
 fn destination_map(destinations: &[Destination]) -> Result<BTreeMap<String, String>> {
@@ -1965,15 +1947,6 @@ mod tests {
             ]
             .map(str::to_owned)
         );
-    }
-
-    #[tokio::test]
-    async fn backlog_recovery_signal_is_observable_once() {
-        let (recovery, mut receiver) = watch::channel(0_u64);
-        signal_backlog_recovery(&recovery);
-        receiver.changed().await.unwrap();
-        assert_eq!(*receiver.borrow_and_update(), 1);
-        assert!(!receiver.has_changed().unwrap());
     }
 
     #[test]

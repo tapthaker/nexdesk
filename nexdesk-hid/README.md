@@ -97,7 +97,7 @@ Each routing process passively monitors its adapter's filtered raw HCI event str
 
 Every HID control and interrupt session also emits one terminal lifecycle record. It identifies the session and channel, inbound/outbound direction, exact local cause (`peer-closed`, receive/send error, queue closure, pairing timeout, or paired-channel cancellation), duration, packet/byte totals, and any operating-system error. Paired host records identify which channel ended first. Fatal service exits and physical-control timeouts are persisted through the same sink.
 
-The Trackpad process additionally correlates native source reception with host ACL transmission and HCI completion events. Two consecutive severe windows trigger a checksum-verified, payload-free incident bundle before only the affected host ACL is reconnected. Recovery retains every bond, process, physical-source link, and unaffected host session.
+The Trackpad process additionally correlates native source reception with host ACL transmission and HCI completion events. Two consecutive severe windows trigger a checksum-verified, payload-free incident bundle. Automatic ACL reconnect is disabled because it creates a visible host outage, and the RTL8761BU's advertised one-shot HCI Flush command resets the controller when data is pending. Detection is therefore evidence-only until bounded, latest-state flow control is validated.
 
 The Pi's journal lives in RAM, so lifecycle events are also flushed to bounded persistent files:
 
