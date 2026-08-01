@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::Command,
     sync::Arc,
     time::{Duration, Instant},
@@ -33,6 +35,8 @@ const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const HOST_ROLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 const HOST_ROLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
+const PHYSICAL_INBOUND_GRACE: Duration = Duration::from_millis(250);
+const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -265,6 +269,71 @@ enum InboundSourceChannel {
     Interrupt(SeqPacket),
 }
 
+enum InboundSourceResult {
+    Connected(SeqPacket, SeqPacket),
+    PairTimedOut,
+    ListenerClosed,
+}
+
+enum ConnectionRace<I, O> {
+    Inbound(I),
+    Outbound(O),
+}
+
+struct PendingInboundSource<'a> {
+    peer: &'a str,
+    control: Option<SeqPacket>,
+    interrupt: Option<SeqPacket>,
+}
+
+impl<'a> PendingInboundSource<'a> {
+    fn new(peer: &'a str) -> Self {
+        Self {
+            peer,
+            control: None,
+            interrupt: None,
+        }
+    }
+
+    fn accept(&mut self, channel: InboundSourceChannel) {
+        match channel {
+            InboundSourceChannel::Control(socket) => {
+                if self.control.replace(socket).is_some() {
+                    log_unpaired_source_channel(self.peer, "control", "replaced-before-pair");
+                }
+            }
+            InboundSourceChannel::Interrupt(socket) => {
+                if self.interrupt.replace(socket).is_some() {
+                    log_unpaired_source_channel(self.peer, "interrupt", "replaced-before-pair");
+                }
+            }
+        }
+    }
+
+    fn complete(&mut self) -> Option<(SeqPacket, SeqPacket)> {
+        if self.control.is_some() && self.interrupt.is_some() {
+            Some((self.control.take().unwrap(), self.interrupt.take().unwrap()))
+        } else {
+            None
+        }
+    }
+
+    fn discard(&mut self, cause: &str) {
+        if self.control.take().is_some() {
+            log_unpaired_source_channel(self.peer, "control", cause);
+        }
+        if self.interrupt.take().is_some() {
+            log_unpaired_source_channel(self.peer, "interrupt", cause);
+        }
+    }
+}
+
+impl Drop for PendingInboundSource<'_> {
+    fn drop(&mut self) {
+        self.discard("connection-race-cancelled");
+    }
+}
+
 struct PeerChannel {
     id: u64,
     packets: mpsc::UnboundedSender<RoutedPacket>,
@@ -474,15 +543,14 @@ async fn maintain_physical_trackpad(
 ) {
     let peer = trackpad_address.to_string();
     loop {
-        let connection = match receive_inbound_source(&mut inbound, &peer).await {
-            Some((control, interrupt)) => Ok((control, interrupt, "inbound")),
-            None => {
-                let _guard = connection_gate.lock().await;
-                connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium))
-                    .await
-                    .map(|(control, interrupt)| (control, interrupt, "outbound"))
-            }
-        };
+        let connection = race_physical_connections(
+            local_address,
+            trackpad_address,
+            &mut inbound,
+            connection_gate.clone(),
+            &peer,
+        )
+        .await;
         match connection {
             Ok((control, interrupt, direction)) => {
                 let session_id = session::next_session_id();
@@ -518,49 +586,94 @@ async fn maintain_physical_trackpad(
     }
 }
 
+async fn race_physical_connections(
+    local_address: Address,
+    trackpad_address: Address,
+    inbound: &mut mpsc::UnboundedReceiver<InboundSourceChannel>,
+    connection_gate: Arc<tokio::sync::Mutex<()>>,
+    peer: &str,
+) -> Result<(SeqPacket, SeqPacket, &'static str)> {
+    let outbound = async move {
+        tokio::time::sleep(PHYSICAL_INBOUND_GRACE).await;
+        let _guard = connection_gate.lock().await;
+        connect_hid_peer(local_address, trackpad_address, Some(SecurityLevel::Medium)).await
+    };
+    tokio::pin!(outbound);
+
+    loop {
+        match race_inbound_first(receive_inbound_source(inbound, peer), outbound.as_mut()).await {
+            ConnectionRace::Inbound(InboundSourceResult::Connected(control, interrupt)) => {
+                println!(
+                    "trackpad-source peer={peer} connection-race winner=inbound loser=outbound-cancelled"
+                );
+                return Ok((control, interrupt, "inbound"));
+            }
+            ConnectionRace::Inbound(InboundSourceResult::PairTimedOut) => continue,
+            ConnectionRace::Inbound(InboundSourceResult::ListenerClosed) => {
+                return outbound
+                    .as_mut()
+                    .await
+                    .map(|(control, interrupt)| (control, interrupt, "outbound"));
+            }
+            ConnectionRace::Outbound(result) => {
+                if result.is_ok() {
+                    println!(
+                        "trackpad-source peer={peer} connection-race winner=outbound loser=inbound-cancelled"
+                    );
+                }
+                return result.map(|(control, interrupt)| (control, interrupt, "outbound"));
+            }
+        }
+    }
+}
+
+async fn race_inbound_first<I, O, Inbound, Outbound>(
+    inbound: Inbound,
+    mut outbound: Pin<&mut Outbound>,
+) -> ConnectionRace<I, O>
+where
+    Inbound: Future<Output = I>,
+    Outbound: Future<Output = O>,
+{
+    tokio::select! {
+        biased;
+        result = inbound => ConnectionRace::Inbound(result),
+        result = &mut outbound => ConnectionRace::Outbound(result),
+    }
+}
+
 async fn receive_inbound_source(
     inbound: &mut mpsc::UnboundedReceiver<InboundSourceChannel>,
     peer: &str,
-) -> Option<(SeqPacket, SeqPacket)> {
-    let deadline = tokio::time::sleep(Duration::from_secs(1));
+) -> InboundSourceResult {
+    let mut pending = PendingInboundSource::new(peer);
+    let first = match inbound.recv().await {
+        Some(channel) => channel,
+        None => return InboundSourceResult::ListenerClosed,
+    };
+    pending.accept(first);
+    if let Some((control, interrupt)) = pending.complete() {
+        return InboundSourceResult::Connected(control, interrupt);
+    }
+
+    let deadline = tokio::time::sleep(INBOUND_CHANNEL_PAIR_TIMEOUT);
     tokio::pin!(deadline);
-    let mut control = None;
-    let mut interrupt = None;
     loop {
         tokio::select! {
             channel = inbound.recv() => match channel {
-                Some(InboundSourceChannel::Control(socket)) => {
-                    if control.replace(socket).is_some() {
-                        log_unpaired_source_channel(peer, "control", "replaced-before-pair");
-                    }
-                }
-                Some(InboundSourceChannel::Interrupt(socket)) => {
-                    if interrupt.replace(socket).is_some() {
-                        log_unpaired_source_channel(peer, "interrupt", "replaced-before-pair");
-                    }
-                }
+                Some(channel) => pending.accept(channel),
                 None => {
-                    if control.is_some() {
-                        log_unpaired_source_channel(peer, "control", "source-listener-stopped");
-                    }
-                    if interrupt.is_some() {
-                        log_unpaired_source_channel(peer, "interrupt", "source-listener-stopped");
-                    }
-                    return None;
-                },
+                    pending.discard("source-listener-stopped");
+                    return InboundSourceResult::ListenerClosed;
+                }
             },
             _ = &mut deadline => {
-                if control.is_some() {
-                    log_unpaired_source_channel(peer, "control", "channel-pair-timeout");
-                }
-                if interrupt.is_some() {
-                    log_unpaired_source_channel(peer, "interrupt", "channel-pair-timeout");
-                }
-                return None;
+                pending.discard("channel-pair-timeout");
+                return InboundSourceResult::PairTimedOut;
             },
         }
-        if control.is_some() && interrupt.is_some() {
-            return Some((control.take().unwrap(), interrupt.take().unwrap()));
+        if let Some((control, interrupt)) = pending.complete() {
+            return InboundSourceResult::Connected(control, interrupt);
         }
     }
 }
@@ -1414,6 +1527,21 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn physical_connection_race_prefers_ready_inbound_channels() {
+        let mut outbound = Box::pin(async { "outbound" });
+        let result = race_inbound_first(async { "inbound" }, outbound.as_mut()).await;
+        assert!(matches!(result, ConnectionRace::Inbound("inbound")));
+    }
+
+    #[tokio::test]
+    async fn physical_connection_race_uses_outbound_while_inbound_is_pending() {
+        let mut outbound = Box::pin(async { "outbound" });
+        let result =
+            race_inbound_first(std::future::pending::<&'static str>(), outbound.as_mut()).await;
+        assert!(matches!(result, ConnectionRace::Outbound("outbound")));
     }
 
     #[test]
