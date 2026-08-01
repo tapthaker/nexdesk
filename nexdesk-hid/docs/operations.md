@@ -36,6 +36,43 @@ Link policy: HOLD SNIFF PARK
 
 Ethernet at `192.168.86.104` is the maintenance path. The Raspberry Pi `dtoverlay=disable-wifi` overlay keeps `wlan0` and `brcmfmac` absent without disabling onboard Bluetooth.
 
+## LAN-only routing
+
+`nexdesk-lan-only.service` applies policy-routing rules before normal network setup. IPv4 may use only the directly attached `192.168.86.0/24`; IPv6 may use link-local or unique-local destinations. Terminal `prohibit` rules reject every other destination, and the service removes default routes from `eth0`. A DHCP exit hook reapplies the policy after every lease bind or renewal, so a renewed router option cannot silently restore WAN access.
+
+Install only from an existing client on the production LAN and retain a timed rollback while testing:
+
+```bash
+ssh root@192.168.86.104 \
+  'systemd-run --unit=nexdesk-lan-only-rollback --on-active=2m \
+   /usr/local/libexec/nexdesk-lan-only remove' || true
+NEXDESK_ROUTER_HOST=root@192.168.86.104 NEXDESK_ENABLE_LAN_ONLY=1 \
+  scripts/install-lan-only-routing.sh
+```
+
+Verify a new LAN SSH connection before cancelling the rollback timer:
+
+```bash
+ssh root@192.168.86.104 'bash -s' <<'REMOTE'
+set -e
+ping -c 1 -W 2 192.168.86.1
+! ip -4 route get 1.1.1.1
+! ping -c 1 -W 2 1.1.1.1
+/usr/local/libexec/nexdesk-lan-only status
+REMOTE
+ssh root@192.168.86.104 \
+  'systemctl stop nexdesk-lan-only-rollback.timer; systemctl reset-failed nexdesk-lan-only-rollback.service 2>/dev/null || true'
+```
+
+To restore WAN routing deliberately, disable and stop the unit. Its `ExecStop` removes only the Nexdesk policy rules and restores the production gateway `192.168.86.1`:
+
+```bash
+ssh root@192.168.86.104 \
+  'systemctl disable --now nexdesk-lan-only.service'
+```
+
+LAN DNS through the gateway and LAN SSH remain routable; direct Internet destinations, including public DNS and NTP servers, are not.
+
 ## Verified forwarding latency
 
 Userspace source receive to host socket submission is negligible: approximately `0.034 ms` p50, `0.046 ms` p95, and `0.052 ms` p99. Controller and radio scheduling dominate the remaining delay.
@@ -138,8 +175,9 @@ After a deployment or Bluetooth configuration change, reboot once and verify:
 ssh root@192.168.86.104 'bash -s' <<'REMOTE'
 set -e
 cat /proc/sys/kernel/random/boot_id
-systemctl is-active bluetooth nexdesk-hid nexdesk-trackpad
+systemctl is-active bluetooth nexdesk-hid nexdesk-trackpad nexdesk-lan-only
 ip -br address show eth0
+ip -4 rule show
 test ! -e /sys/class/net/wlan0
 test ! -d /sys/module/brcmfmac
 hciconfig -a
@@ -154,6 +192,7 @@ REMOTE
 Acceptance requires:
 
 - Ethernet returns at `192.168.86.104`; Wi-Fi remains absent.
+- `nexdesk-lan-only.service` is active, no default route exists, the LAN gateway is reachable, and a public route lookup is prohibited.
 - Controller names and permanent addresses remain correct.
 - SliceMK is encrypted on the onboard controller and appears as `SliceMK ErgoDox Keyboard`.
 - Both services are active and enabled.

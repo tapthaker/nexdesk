@@ -1,0 +1,13 @@
+[Unit]
+Description=Nexdesk LAN-only routing policy
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/nexdesk-lan-only apply
+ExecStop=/usr/local/libexec/nexdesk-lan-only remove
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

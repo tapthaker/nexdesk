@@ -45,7 +45,7 @@ ssh nexdesk-pi 'sudo systemctl status nexdesk-hid.service'
 ssh -t nexdesk-pi 'sudo journalctl -fu nexdesk-hid.service'
 ```
 
-The service selects the Bluetooth adapter by permanent address, because Linux may change its `hciN` name after reboot.
+The service selects the Bluetooth adapter by permanent address, because Linux may change its `hciN` name after reboot. After Bluetooth deployment and pairing are complete, `scripts/install-lan-only-routing.sh` can persistently restrict the appliance to its directly attached Ethernet LAN; it requires the explicit `NEXDESK_ENABLE_LAN_ONLY=1` opt-in. See the operations guide before applying it.
 
 ## Pairing
 
