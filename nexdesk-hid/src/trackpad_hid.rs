@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bluer::{
@@ -226,8 +226,23 @@ struct PhysicalRequest {
 type PhysicalSender = mpsc::Sender<PhysicalRequest>;
 
 #[derive(Debug)]
+struct RoutedPacket {
+    bytes: Vec<u8>,
+    received_at: Instant,
+}
+
+impl RoutedPacket {
+    fn now(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            received_at: Instant::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
 enum SourceEvent {
-    Packet(Vec<u8>),
+    Packet(RoutedPacket),
     Disconnected,
 }
 
@@ -238,14 +253,14 @@ enum InboundSourceChannel {
 
 struct PeerChannel {
     id: u64,
-    packets: mpsc::UnboundedSender<Vec<u8>>,
+    packets: mpsc::UnboundedSender<RoutedPacket>,
 }
 
 enum PeerEvent {
     Connected {
         address: String,
         id: u64,
-        packets: mpsc::UnboundedSender<Vec<u8>>,
+        packets: mpsc::UnboundedSender<RoutedPacket>,
     },
     Disconnected {
         address: String,
@@ -351,7 +366,7 @@ async fn serve_routing_loop(
                         dispatch_packet(
                             &mut peers,
                             address,
-                            TRACKPAD_RELEASE_PACKET.to_vec(),
+                            RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
                             "physical-disconnect",
                         );
                     }
@@ -362,11 +377,21 @@ async fn serve_routing_loop(
                 match read_route_state(&options.route_state) {
                     Ok(label) if label != selected && destinations.contains_key(&label) => {
                         if let Some(address) = destinations.get(&selected) {
-                            dispatch_packet(&mut peers, address, TRACKPAD_RELEASE_PACKET.to_vec(), "handoff-release");
+                            dispatch_packet(
+                                &mut peers,
+                                address,
+                                RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
+                                "handoff-release",
+                            );
                         }
                         selected = label;
                         if let Some(address) = destinations.get(&selected) {
-                            dispatch_packet(&mut peers, address, TRACKPAD_RELEASE_PACKET.to_vec(), "handoff-initialize");
+                            dispatch_packet(
+                                &mut peers,
+                                address,
+                                RoutedPacket::now(TRACKPAD_RELEASE_PACKET.to_vec()),
+                                "handoff-initialize",
+                            );
                         }
                         println!("trackpad-route selected={selected} source=route-state state=switched");
                     }
@@ -500,15 +525,17 @@ async fn run_physical_connection(
                 Ok(0) => return,
                 Ok(length) => {
                     report_count += 1;
-                    let packet = interrupt_buffer[..length].to_vec();
-                    let report_id = packet.get(1).copied().unwrap_or_default();
-                    if observed_report_ids.insert(report_id) || should_log_report_count(report_count) {
+                    let packet = RoutedPacket::now(interrupt_buffer[..length].to_vec());
+                    let report_id = packet.bytes.get(1).copied().unwrap_or_default();
+                    let should_log =
+                        observed_report_ids.insert(report_id) || should_log_report_count(report_count);
+                    if events.send(SourceEvent::Packet(packet)).is_err() {
+                        return;
+                    }
+                    if should_log {
                         println!(
                             "trackpad-source peer={peer} reports={report_count} report_id=0x{report_id:02x} bytes={length}"
                         );
-                    }
-                    if events.send(SourceEvent::Packet(packet)).is_err() {
-                        return;
                     }
                 }
                 Err(error) => {
@@ -818,7 +845,7 @@ async fn handle_transport_interrupt(socket: SeqPacket, peer: String) {
 async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
-    mut packets: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut packets: mpsc::UnboundedReceiver<RoutedPacket>,
 ) {
     if let Err(error) = socket.send(TRACKPAD_RELEASE_PACKET).await {
         eprintln!("trackpad-hid peer={peer} channel=interrupt initialization_error={error}");
@@ -826,6 +853,7 @@ async fn handle_routed_interrupt(
     }
     let mut buffer = [0_u8; 512];
     let mut sent_count = 0_u64;
+    let mut latency = ForwardLatencyStats::default();
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
@@ -841,19 +869,72 @@ async fn handle_routed_interrupt(
             },
             packet = packets.recv() => match packet {
                 Some(packet) => {
-                    if let Err(error) = socket.send(&packet).await {
+                    let send_started = Instant::now();
+                    let queue_delay = send_started.saturating_duration_since(packet.received_at);
+                    if let Err(error) = socket.send(&packet.bytes).await {
                         eprintln!("trackpad-hid peer={peer} channel=interrupt send_error={error}");
                         return;
                     }
+                    let send_delay = send_started.elapsed();
+                    let total_delay = packet.received_at.elapsed();
                     sent_count += 1;
+                    latency.record(queue_delay, send_delay, total_delay);
                     if should_log_report_count(sent_count) {
-                        println!("trackpad-hid peer={peer} channel=interrupt reports_sent={sent_count}");
+                        println!(
+                            "trackpad-hid peer={peer} channel=interrupt reports_sent={sent_count} {}",
+                            latency.summary()
+                        );
+                        latency.clear();
                     }
                 }
                 None => return,
             }
         }
     }
+}
+
+#[derive(Default)]
+struct ForwardLatencyStats {
+    queue_us: Vec<u64>,
+    send_us: Vec<u64>,
+    total_us: Vec<u64>,
+}
+
+impl ForwardLatencyStats {
+    fn record(&mut self, queue: Duration, send: Duration, total: Duration) {
+        self.queue_us.push(duration_us(queue));
+        self.send_us.push(duration_us(send));
+        self.total_us.push(duration_us(total));
+    }
+
+    fn summary(&mut self) -> String {
+        format!(
+            "latency_us queue_p95={} send_p95={} total_p50={} total_p95={} total_max={}",
+            percentile(&mut self.queue_us, 95),
+            percentile(&mut self.send_us, 95),
+            percentile(&mut self.total_us, 50),
+            percentile(&mut self.total_us, 95),
+            self.total_us.iter().copied().max().unwrap_or_default(),
+        )
+    }
+
+    fn clear(&mut self) {
+        self.queue_us.clear();
+        self.send_us.clear();
+        self.total_us.clear();
+    }
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+fn percentile(values: &mut [u64], percentile: usize) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    values[(values.len() - 1) * percentile.min(100) / 100]
 }
 
 fn should_log_report_count(count: u64) -> bool {
@@ -863,7 +944,7 @@ fn should_log_report_count(count: u64) -> bool {
 fn dispatch_packet(
     peers: &mut BTreeMap<String, PeerChannel>,
     address: &str,
-    packet: Vec<u8>,
+    packet: RoutedPacket,
     source: &str,
 ) {
     let Some(peer) = peers.get(address) else {
@@ -1039,6 +1120,14 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forwarding_latency_percentiles_are_deterministic() {
+        let mut values = vec![100, 10, 50, 30, 20];
+        assert_eq!(percentile(&mut values, 50), 30);
+        assert_eq!(percentile(&mut values, 95), 50);
+        assert_eq!(percentile(&mut [], 95), 0);
     }
 
     #[test]

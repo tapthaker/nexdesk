@@ -32,7 +32,7 @@ Physical Magic Trackpad -> control broker -> Omarchy control channel
 Physical Magic Trackpad -> selected-only data router -> active host
 ```
 
-Host control handlers virtualize mutable Apple feature writes and known immutable capability reads. Selector state is kept per host, so macOS and Linux cannot overwrite the physical Trackpad's shared vendor state. Unknown read-only requests may use the serialized physical-control broker. The physical interrupt reader runs independently of control transactions, and reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`.
+Host control handlers virtualize mutable Apple feature writes and known immutable capability reads. Selector state is kept per host, so macOS and Linux cannot overwrite the physical Trackpad's shared vendor state. Unknown read-only requests may use the serialized physical-control broker. The physical interrupt reader runs independently of control transactions, and reports are dispatched only to the destination named in `/run/nexdesk-hid/selected`. Rate-limited forwarding telemetry reports queue, socket-send, and total userspace latency percentiles every 256 reports.
 
 The keyboard uses a different Bluetooth controller and address. BlueZ's global SDP registry is enabled only during explicit, isolated pairing windows so the keyboard and trackpad descriptors cannot contaminate each other's host cache entries.
 
