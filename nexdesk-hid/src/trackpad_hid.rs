@@ -514,6 +514,7 @@ async fn run_physical_connection(
     events: &mpsc::UnboundedSender<SourceEvent>,
     peer: &str,
 ) {
+    force_active_link(&interrupt, peer, "source-interrupt");
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
@@ -826,6 +827,7 @@ async fn handle_host_control(
 }
 
 async fn handle_transport_interrupt(socket: SeqPacket, peer: String) {
+    force_active_link(&socket, &peer, "host-interrupt");
     if socket.send(TRACKPAD_RELEASE_PACKET).await.is_err() {
         return;
     }
@@ -847,6 +849,7 @@ async fn handle_routed_interrupt(
     peer: String,
     mut packets: mpsc::UnboundedReceiver<RoutedPacket>,
 ) {
+    force_active_link(&socket, &peer, "host-interrupt");
     if let Err(error) = socket.send(TRACKPAD_RELEASE_PACKET).await {
         eprintln!("trackpad-hid peer={peer} channel=interrupt initialization_error={error}");
         return;
@@ -939,6 +942,17 @@ fn percentile(values: &mut [u64], percentile: usize) -> u64 {
 
 fn should_log_report_count(count: u64) -> bool {
     count == 1 || count.is_multiple_of(256)
+}
+
+fn force_active_link(socket: &SeqPacket, peer: &str, channel: &str) {
+    match socket.as_ref().set_power_forced_active(true) {
+        Ok(()) => println!(
+            "trackpad-hid peer={peer} channel={channel} power=force-active state=configured"
+        ),
+        Err(error) => {
+            eprintln!("trackpad-hid peer={peer} channel={channel} power=force-active error={error}")
+        }
+    }
 }
 
 fn dispatch_packet(
