@@ -492,6 +492,7 @@ async fn run_physical_connection(
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
+    let mut control_ready = true;
     loop {
         tokio::select! {
             result = interrupt.recv(&mut interrupt_buffer) => match result {
@@ -516,14 +517,22 @@ async fn run_physical_connection(
             },
             request = requests.recv() => match request {
                 Some(request) => {
+                    if !control_ready {
+                        let _ = request.response.send(Err(
+                            "physical trackpad control channel is not ready".to_owned()
+                        ));
+                        continue;
+                    }
                     let response = transact_control(&control, &request.packet)
                         .await
                         .map_err(|error| format!("{error:#}"));
-                    let failed = response.is_err();
-                    let _ = request.response.send(response);
-                    if failed {
-                        return;
+                    if let Err(error) = &response {
+                        control_ready = false;
+                        eprintln!(
+                            "trackpad-source peer={peer} channel=control state=not-ready error={error}"
+                        );
                     }
+                    let _ = request.response.send(response);
                 }
                 None => return,
             }
