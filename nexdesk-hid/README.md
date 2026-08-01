@@ -110,7 +110,11 @@ sudo grep -hE 'state=(disconnected|connect-failed|hardware-error|data-buffer-ove
 sudo journalctl -u nexdesk-hid.service -u nexdesk-trackpad.service -g 'bluetooth-link|bluetooth-controller'
 ```
 
-The persistent logs intentionally contain only lifecycle diagnostics, not native HID report payloads or keystrokes.
+The persistent logs intentionally contain only lifecycle diagnostics, not native HID report payloads or keystrokes. After noticing a quirk, collect a checksum manifest, persistent events, current topology, service state, and current-boot Bluetooth journals without changing runtime state:
+
+```bash
+NEXDESK_ROUTER_HOST=nexdesk-pi scripts/collect-diagnostics.sh
+```
 
 ## Commands
 
