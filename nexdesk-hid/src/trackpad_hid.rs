@@ -38,6 +38,8 @@ const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
 const PHYSICAL_INBOUND_GRACE: Duration = Duration::from_millis(250);
 const PHYSICAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
+const BACKLOG_EVIDENCE_HELPER: &str = "/usr/local/libexec/nexdesk-capture-backlog-evidence";
+const BACKLOG_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
 const HID_NOT_READY_RESPONSE: [u8; 1] = [0x01];
 
 pub struct ServerOptions {
@@ -365,6 +367,22 @@ enum PeerEvent {
     },
 }
 
+enum HostSessionEnd {
+    Channel(&'static str, ChannelExit),
+    BacklogRecovery,
+}
+
+struct OutboundHostOptions {
+    adapter: bluer::Adapter,
+    adapter_name: String,
+    local_address: Address,
+    remote_address: Address,
+    peer_events: mpsc::UnboundedSender<PeerEvent>,
+    source_rx: watch::Receiver<Option<PhysicalSender>>,
+    recovery_rx: watch::Receiver<u64>,
+    connection_gate: Arc<tokio::sync::Mutex<()>>,
+}
+
 async fn serve_routing_loop(
     control: &SeqPacketListener,
     interrupt: &SeqPacketListener,
@@ -392,16 +410,21 @@ async fn serve_routing_loop(
     let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+    let mut host_recoveries = BTreeMap::new();
     for remote_address in remote_addresses {
-        tokio::spawn(maintain_outbound_host(
-            adapter.clone(),
-            adapter_name.to_owned(),
+        let peer = remote_address.to_string();
+        let (recovery_tx, recovery_rx) = watch::channel(0_u64);
+        host_recoveries.insert(peer, recovery_tx);
+        tokio::spawn(maintain_outbound_host(OutboundHostOptions {
+            adapter: adapter.clone(),
+            adapter_name: adapter_name.to_owned(),
             local_address,
             remote_address,
-            peer_event_tx.clone(),
-            source_rx.clone(),
-            connection_gate.clone(),
-        ));
+            peer_events: peer_event_tx.clone(),
+            source_rx: source_rx.clone(),
+            recovery_rx,
+            connection_gate: connection_gate.clone(),
+        }));
     }
     tokio::spawn(maintain_physical_trackpad(
         local_address,
@@ -492,7 +515,7 @@ async fn serve_routing_loop(
                                 selected_peer,
                                 backlog_clock.elapsed(),
                             ) {
-                                log_backlog_assessment(assessment);
+                                handle_backlog_assessment(assessment, &host_recoveries);
                             }
                         }
                     }
@@ -540,14 +563,37 @@ async fn serve_routing_loop(
     }
 }
 
-fn log_backlog_assessment(assessment: crate::backlog::Assessment) {
-    let (state, action, metrics) = match assessment {
+fn handle_backlog_assessment(
+    assessment: crate::backlog::Assessment,
+    host_recoveries: &BTreeMap<String, watch::Sender<u64>>,
+) {
+    match assessment {
         crate::backlog::Assessment::Suspected(metrics) => {
-            ("suspected", "continue-observation", metrics)
+            log_backlog_metrics("suspected", "continue-observation", &metrics, false);
         }
-        crate::backlog::Assessment::Cleared(metrics) => ("cleared", "none", metrics),
-        crate::backlog::Assessment::Detected(metrics) => ("detected", "observe-only", metrics),
-    };
+        crate::backlog::Assessment::Cleared(metrics) => {
+            log_backlog_metrics("cleared", "none", &metrics, false);
+        }
+        crate::backlog::Assessment::Detected(metrics) => {
+            log_backlog_metrics("detected", "capture-evidence", &metrics, true);
+            let Some(recovery) = host_recoveries.get(&metrics.peer).cloned() else {
+                crate::diagnostics::error(format!(
+                    "trackpad-backlog peer={} state=recovery-deferred cause=host-manager-unavailable",
+                    metrics.peer
+                ));
+                return;
+            };
+            tokio::spawn(prepare_backlog_recovery(metrics, recovery));
+        }
+    }
+}
+
+fn log_backlog_metrics(
+    state: &str,
+    action: &str,
+    metrics: &crate::backlog::WindowMetrics,
+    error: bool,
+) {
     let message = format!(
         "trackpad-backlog peer={} state={state} action={action} samples={} consecutive_severe_windows={} latency_us p50={} p95={} p99={} max={}",
         metrics.peer,
@@ -558,11 +604,75 @@ fn log_backlog_assessment(assessment: crate::backlog::Assessment) {
         duration_us(metrics.p99),
         duration_us(metrics.maximum),
     );
-    if state == "detected" {
+    if error {
         crate::diagnostics::error(message);
     } else {
         crate::diagnostics::event(message);
     }
+}
+
+async fn prepare_backlog_recovery(
+    metrics: crate::backlog::WindowMetrics,
+    recovery: watch::Sender<u64>,
+) {
+    match capture_backlog_evidence(&metrics).await {
+        Ok(evidence) => {
+            crate::diagnostics::event(format!(
+                "trackpad-backlog peer={} state=evidence-verified {evidence}",
+                metrics.peer
+            ));
+            signal_backlog_recovery(&recovery);
+            crate::diagnostics::event(format!(
+                "trackpad-backlog peer={} state=recovery-requested action=targeted-acl-reconnect",
+                metrics.peer
+            ));
+        }
+        Err(error) => crate::diagnostics::error(format!(
+            "trackpad-backlog peer={} state=recovery-deferred cause=evidence-capture-failed error={error:#}",
+            metrics.peer
+        )),
+    }
+}
+
+async fn capture_backlog_evidence(metrics: &crate::backlog::WindowMetrics) -> Result<String> {
+    let mut command = tokio::process::Command::new(BACKLOG_EVIDENCE_HELPER);
+    command
+        .args(backlog_evidence_args(metrics))
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(BACKLOG_EVIDENCE_TIMEOUT, command.output())
+        .await
+        .wrap_err("timed out capturing Trackpad backlog evidence")?
+        .wrap_err("failed to execute Trackpad backlog evidence helper")?;
+    if !output.status.success() {
+        bail!(
+            "Trackpad backlog evidence helper exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let output = String::from_utf8(output.stdout)
+        .wrap_err("Trackpad backlog evidence helper returned non-UTF-8 output")?;
+    let output = output.trim();
+    if !output.starts_with("backlog-evidence state=verified ") {
+        bail!("Trackpad backlog evidence helper did not verify its bundle: {output:?}");
+    }
+    Ok(output.to_owned())
+}
+
+fn backlog_evidence_args(metrics: &crate::backlog::WindowMetrics) -> [String; 7] {
+    [
+        metrics.peer.clone(),
+        metrics.samples.to_string(),
+        duration_us(metrics.p50).to_string(),
+        duration_us(metrics.p95).to_string(),
+        duration_us(metrics.p99).to_string(),
+        duration_us(metrics.maximum).to_string(),
+        metrics.consecutive_severe_windows.to_string(),
+    ]
+}
+
+fn signal_backlog_recovery(recovery: &watch::Sender<u64>) {
+    recovery.send_modify(|generation| *generation = generation.wrapping_add(1));
 }
 
 fn destination_map(destinations: &[Destination]) -> Result<BTreeMap<String, String>> {
@@ -943,15 +1053,17 @@ async fn wait_for_central_host_role(
     bail!("host ACL was absent from {adapter_name} after HID channels connected")
 }
 
-async fn maintain_outbound_host(
-    adapter: bluer::Adapter,
-    adapter_name: String,
-    local_address: Address,
-    remote_address: Address,
-    peer_events: mpsc::UnboundedSender<PeerEvent>,
-    source_rx: watch::Receiver<Option<PhysicalSender>>,
-    connection_gate: Arc<tokio::sync::Mutex<()>>,
-) {
+async fn maintain_outbound_host(options: OutboundHostOptions) {
+    let OutboundHostOptions {
+        adapter,
+        adapter_name,
+        local_address,
+        remote_address,
+        peer_events,
+        source_rx,
+        mut recovery_rx,
+        connection_gate,
+    } = options;
     let peer = remote_address.to_string();
     let device = match adapter.device(remote_address) {
         Ok(device) => device,
@@ -963,10 +1075,21 @@ async fn maintain_outbound_host(
         }
     };
     loop {
+        match recovery_rx.has_changed() {
+            Ok(true) => {
+                let _ = *recovery_rx.borrow_and_update();
+                disconnect_backlogged_host(&device, &peer).await;
+                tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
+            }
+            Ok(false) => {}
+            Err(_) => return,
+        }
+
         let connection = {
             let _guard = connection_gate.lock().await;
             connect_hid_peer(local_address, remote_address, None).await
         };
+        let mut recovered = false;
         match connection {
             Ok((control, interrupt)) => {
                 let snapshot = match wait_for_central_host_role(&adapter_name, &peer).await {
@@ -1007,9 +1130,22 @@ async fn maintain_outbound_host(
                     return;
                 }
                 println!("trackpad-hid peer={peer} session={id} channels=control,interrupt direction=outbound state=connected");
-                let (trigger_channel, exit) = tokio::select! {
-                    exit = handle_host_control(control, peer.clone(), source_rx.clone(), id, "outbound") => ("control", exit),
-                    exit = handle_routed_interrupt(interrupt, peer.clone(), packet_rx, id, "outbound") => ("interrupt", exit),
+                let session_end = tokio::select! {
+                    exit = handle_host_control(control, peer.clone(), source_rx.clone(), id, "outbound") => HostSessionEnd::Channel("control", exit),
+                    exit = handle_routed_interrupt(interrupt, peer.clone(), packet_rx, id, "outbound") => HostSessionEnd::Channel("interrupt", exit),
+                    result = recovery_rx.changed() => {
+                        if result.is_err() {
+                            return;
+                        }
+                        HostSessionEnd::BacklogRecovery
+                    }
+                };
+                let (trigger_channel, exit) = match session_end {
+                    HostSessionEnd::Channel(channel, exit) => (channel, exit),
+                    HostSessionEnd::BacklogRecovery => {
+                        recovered = true;
+                        ("recovery", ChannelExit::normal("hci-backlog-recovery"))
+                    }
                 };
                 session::log_paired_disconnect(
                     "trackpad-hid",
@@ -1024,6 +1160,10 @@ async fn maintain_outbound_host(
                     address: peer.clone(),
                     id,
                 });
+                if recovered {
+                    disconnect_backlogged_host(&device, &peer).await;
+                    tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
+                }
             }
             Err(error) => {
                 crate::diagnostics::error(format!(
@@ -1031,7 +1171,33 @@ async fn maintain_outbound_host(
                 ));
             }
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if recovered {
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            result = recovery_rx.changed() => {
+                if result.is_err() {
+                    return;
+                }
+                disconnect_backlogged_host(&device, &peer).await;
+                tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
+            }
+        }
+    }
+}
+
+async fn disconnect_backlogged_host(device: &bluer::Device, peer: &str) {
+    crate::diagnostics::event(format!(
+        "trackpad-backlog peer={peer} state=recovery-started action=targeted-acl-disconnect"
+    ));
+    match device.disconnect().await {
+        Ok(()) => crate::diagnostics::event(format!(
+            "trackpad-backlog peer={peer} state=acl-disconnected action=immediate-reconnect"
+        )),
+        Err(error) => crate::diagnostics::error(format!(
+            "trackpad-backlog peer={peer} state=acl-disconnect-failed action=immediate-reconnect error={error:?}"
+        )),
     }
 }
 
@@ -1773,6 +1939,41 @@ mod tests {
         assert!(!should_log_report_count(2));
         assert!(should_log_report_count(256));
         assert!(should_log_report_count(512));
+    }
+
+    #[test]
+    fn formats_payload_free_backlog_evidence_arguments() {
+        let metrics = crate::backlog::WindowMetrics {
+            peer: "68:5E:DD:55:7F:56".to_owned(),
+            samples: 64,
+            p50: Duration::from_millis(400),
+            p95: Duration::from_millis(700),
+            p99: Duration::from_millis(800),
+            maximum: Duration::from_millis(900),
+            consecutive_severe_windows: 2,
+        };
+        assert_eq!(
+            backlog_evidence_args(&metrics),
+            [
+                "68:5E:DD:55:7F:56",
+                "64",
+                "400000",
+                "700000",
+                "800000",
+                "900000",
+                "2",
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[tokio::test]
+    async fn backlog_recovery_signal_is_observable_once() {
+        let (recovery, mut receiver) = watch::channel(0_u64);
+        signal_backlog_recovery(&recovery);
+        receiver.changed().await.unwrap();
+        assert_eq!(*receiver.borrow_and_update(), 1);
+        assert!(!receiver.has_changed().unwrap());
     }
 
     #[test]

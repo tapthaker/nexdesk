@@ -97,14 +97,17 @@ Each routing process passively monitors its adapter's filtered raw HCI event str
 
 Every HID control and interrupt session also emits one terminal lifecycle record. It identifies the session and channel, inbound/outbound direction, exact local cause (`peer-closed`, receive/send error, queue closure, pairing timeout, or paired-channel cancellation), duration, packet/byte totals, and any operating-system error. Paired host records identify which channel ended first. Fatal service exits and physical-control timeouts are persisted through the same sink.
 
+The Trackpad process additionally correlates native source reception with host ACL transmission and HCI completion events. Two consecutive severe windows trigger a checksum-verified, payload-free incident bundle before only the affected host ACL is reconnected. Recovery retains every bond, process, physical-source link, and unaffected host session.
+
 The Pi's journal lives in RAM, so lifecycle events are also flushed to bounded persistent files:
 
 ```text
 /var/lib/nexdesk-hid/keyboard-events.log
 /var/lib/nexdesk-hid/trackpad-events.log
+/var/lib/nexdesk-hid/backlog-incidents/*.tar.gz{,.sha256}
 ```
 
-A file rotates at 8 MiB on process startup and retains three archives. Inspect disconnects and controller failures with:
+A lifecycle file rotates at 8 MiB on process startup and retains three archives. Inspect disconnects and controller failures with:
 
 ```bash
 sudo grep -hE 'state=(disconnected|connect-failed|hardware-error|data-buffer-overflow)' \

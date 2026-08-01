@@ -91,6 +91,8 @@ The Trackpad process also measures the controller path through Linux's passive H
 
 Backlog detection evaluates only the selected host and resets partial evidence across route changes or a two-second report gap. It requires two consecutive 64-report windows with total p95 of at least `350 ms`; one severe window is logged as `trackpad-backlog state=suspected`, and a following healthy window clears the suspicion. A 30-second process-start grace period avoids stale completion correlation, and a ten-minute incident cooldown prevents recovery loops. These values separate the captured post-reconnect windows, whose p95 remained below `290 ms`, from the stale Mac ACL windows, which repeatedly measured `395-1051 ms` p95.
 
+A detected incident first runs `/usr/local/libexec/nexdesk-capture-backlog-evidence`. The helper writes a payload-free bundle under `/var/lib/nexdesk-hid/backlog-incidents`, verifies its internal checksums, writes a bundle SHA-256 sidecar, and retains the newest six bundles. Recovery is deferred if that verification fails. After successful evidence capture, only the affected host manager closes its HID pair, asks BlueZ to disconnect that exact hci1 peer, waits `250 ms`, and reconnects immediately through the existing Central-role and encryption admission checks. It does not restart either service, alter a bond, disconnect the physical Trackpad, or disturb the other host. The ten-minute cooldown bounds repeated recovery if the controller cannot improve.
+
 ## Safe SliceMK bond recovery
 
 Do not re-pair a healthy SliceMK. First collect evidence if it stops reconnecting:
