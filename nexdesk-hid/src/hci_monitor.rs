@@ -89,6 +89,29 @@ impl HciConnectionList {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionRole {
+    Central,
+    Peripheral,
+}
+
+impl ConnectionRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Central => "central",
+            Self::Peripheral => "peripheral",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectionSnapshot {
+    pub handle: u16,
+    pub role: ConnectionRole,
+    pub authenticated: bool,
+    pub encrypted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HciEvent {
     ConnectionRequest {
@@ -449,15 +472,22 @@ impl MonitorState {
     }
 }
 
+pub fn connection_snapshot(adapter: &str, peer: &str) -> io::Result<Option<ConnectionSnapshot>> {
+    let index = adapter_index(adapter)?;
+    let socket = open_raw_socket()?;
+    let connections = connection_list(socket.as_raw_fd(), index)?;
+    Ok(snapshot_for_peer(&connections, peer))
+}
+
 pub fn start(adapter: &str) {
-    let Some(index) = adapter
-        .strip_prefix("hci")
-        .and_then(|value| value.parse().ok())
-    else {
-        diagnostics::error(format!(
-            "bluetooth-monitor adapter={adapter} state=unavailable error=invalid-adapter-name"
-        ));
-        return;
+    let index = match adapter_index(adapter) {
+        Ok(index) => index,
+        Err(error) => {
+            diagnostics::error(format!(
+                "bluetooth-monitor adapter={adapter} state=unavailable error={error:?}"
+            ));
+            return;
+        }
     };
     let adapter = adapter.to_owned();
     let initial = open_monitor(index);
@@ -503,7 +533,14 @@ fn monitor_forever(
     }
 }
 
-fn open_monitor(index: u16) -> io::Result<(OwnedFd, Vec<HciConnectionInfo>)> {
+fn adapter_index(adapter: &str) -> io::Result<u16> {
+    adapter
+        .strip_prefix("hci")
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid HCI adapter name"))
+}
+
+fn open_raw_socket() -> io::Result<OwnedFd> {
     let raw_fd = unsafe {
         libc::socket(
             AF_BLUETOOTH,
@@ -514,7 +551,30 @@ fn open_monitor(index: u16) -> io::Result<(OwnedFd, Vec<HciConnectionInfo>)> {
     if raw_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let socket = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
+fn snapshot_for_peer(connections: &[HciConnectionInfo], peer: &str) -> Option<ConnectionSnapshot> {
+    connections
+        .iter()
+        .find(|connection| {
+            connection.link_type == 0x01
+                && format_address(connection.address.bytes).eq_ignore_ascii_case(peer)
+        })
+        .map(|connection| ConnectionSnapshot {
+            handle: connection.handle,
+            role: if connection.link_mode & HCI_LM_CENTRAL != 0 {
+                ConnectionRole::Central
+            } else {
+                ConnectionRole::Peripheral
+            },
+            authenticated: connection.link_mode & HCI_LM_AUTHENTICATED != 0,
+            encrypted: connection.link_mode & HCI_LM_ENCRYPTED != 0,
+        })
+}
+
+fn open_monitor(index: u16) -> io::Result<(OwnedFd, Vec<HciConnectionInfo>)> {
+    let socket = open_raw_socket()?;
 
     let mut filter = HciFilter {
         type_mask: 1_u32 << HCI_EVENT_PKT,
@@ -985,6 +1045,31 @@ mod tests {
         assert_eq!(status_name(0x13), "remote-user-terminated-connection");
         assert_eq!(status_name(0x16), "local-host-terminated-connection");
         assert_eq!(status_name(0x3d), "connection-terminated-mic-failure");
+    }
+
+    #[test]
+    fn snapshots_kernel_role_and_security_for_a_classic_peer() {
+        let connections = [HciConnectionInfo {
+            handle: 9,
+            address: BdAddr {
+                bytes: [0x56, 0x7f, 0x55, 0xdd, 0x5e, 0x68],
+            },
+            link_type: 0x01,
+            outbound: 1,
+            state: 1,
+            link_mode: HCI_LM_CENTRAL | HCI_LM_AUTHENTICATED | HCI_LM_ENCRYPTED,
+        }];
+
+        assert_eq!(
+            snapshot_for_peer(&connections, "68:5e:dd:55:7f:56"),
+            Some(ConnectionSnapshot {
+                handle: 9,
+                role: ConnectionRole::Central,
+                authenticated: true,
+                encrypted: true,
+            })
+        );
+        assert_eq!(snapshot_for_peer(&connections, "00:00:00:00:00:00"), None);
     }
 
     #[test]

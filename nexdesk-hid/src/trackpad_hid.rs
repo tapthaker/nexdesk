@@ -30,6 +30,9 @@ const TRACKPAD_DEVICE_CLASS: &str = "0x002580";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const HOST_ROLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
+const HOST_ROLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -155,7 +158,15 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
     );
 
     if let Some(routing) = routing {
-        serve_routing_loop(&control, &interrupt, address, routing).await?;
+        serve_routing_loop(
+            &control,
+            &interrupt,
+            &adapter,
+            &adapter_name,
+            address,
+            routing,
+        )
+        .await?;
     } else {
         serve_transport_loop(&control, &interrupt).await?;
     }
@@ -274,6 +285,8 @@ enum PeerEvent {
 async fn serve_routing_loop(
     control: &SeqPacketListener,
     interrupt: &SeqPacketListener,
+    adapter: &bluer::Adapter,
+    adapter_name: &str,
     local_address: Address,
     options: RoutingOptions,
 ) -> Result<()> {
@@ -293,6 +306,19 @@ async fn serve_routing_loop(
     let (source_event_tx, mut source_event_rx) = mpsc::unbounded_channel();
     let (source_tx, source_rx) = watch::channel::<Option<PhysicalSender>>(None);
     let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
+
+    let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+    for remote_address in remote_addresses {
+        tokio::spawn(maintain_outbound_host(
+            adapter.clone(),
+            adapter_name.to_owned(),
+            local_address,
+            remote_address,
+            peer_event_tx.clone(),
+            source_rx.clone(),
+            connection_gate.clone(),
+        ));
+    }
     tokio::spawn(maintain_physical_trackpad(
         local_address,
         trackpad_address,
@@ -301,17 +327,6 @@ async fn serve_routing_loop(
         inbound_source_rx,
         connection_gate.clone(),
     ));
-
-    let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
-    for remote_address in remote_addresses {
-        tokio::spawn(maintain_outbound_host(
-            local_address,
-            remote_address,
-            peer_event_tx.clone(),
-            source_rx.clone(),
-            connection_gate.clone(),
-        ));
-    }
 
     let mut peers = BTreeMap::new();
     let mut route_poll = tokio::time::interval(ROUTE_POLL_INTERVAL);
@@ -687,29 +702,87 @@ async fn enable_multitouch(control: &SeqPacket) -> Result<()> {
     Ok(())
 }
 
+async fn wait_for_central_host_role(
+    adapter_name: &str,
+    peer: &str,
+) -> Result<crate::hci_monitor::ConnectionSnapshot> {
+    let deadline = Instant::now() + HOST_ROLE_SETTLE_TIMEOUT;
+    let mut last_snapshot = None;
+    let mut last_error = None;
+    loop {
+        match crate::hci_monitor::connection_snapshot(adapter_name, peer) {
+            Ok(Some(snapshot)) if snapshot.role == crate::hci_monitor::ConnectionRole::Central => {
+                return Ok(snapshot);
+            }
+            Ok(Some(snapshot)) => last_snapshot = Some(snapshot),
+            Ok(None) => {}
+            Err(error) => last_error = Some(error),
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(HOST_ROLE_POLL_INTERVAL).await;
+    }
+    if let Some(snapshot) = last_snapshot {
+        bail!(
+            "host ACL role remained {} on {adapter_name} handle 0x{:04x}",
+            snapshot.role.as_str(),
+            snapshot.handle
+        );
+    }
+    if let Some(error) = last_error {
+        return Err(error).wrap_err("failed to inspect host ACL role");
+    }
+    bail!("host ACL was absent from {adapter_name} after HID channels connected")
+}
+
 async fn maintain_outbound_host(
+    adapter: bluer::Adapter,
+    adapter_name: String,
     local_address: Address,
     remote_address: Address,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
-    mut source_rx: watch::Receiver<Option<PhysicalSender>>,
+    source_rx: watch::Receiver<Option<PhysicalSender>>,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = remote_address.to_string();
-    loop {
-        while source_rx.borrow().is_none() {
-            if source_rx.changed().await.is_err() {
-                crate::diagnostics::event(format!(
-                    "trackpad-hid peer={peer} direction=outbound state=stopped cause=source-monitor-stopped"
-                ));
-                return;
-            }
+    let device = match adapter.device(remote_address) {
+        Ok(device) => device,
+        Err(error) => {
+            crate::diagnostics::error(format!(
+                "trackpad-hid peer={peer} direction=outbound state=stopped cause=bluez-device-unavailable error={error:?}"
+            ));
+            return;
         }
+    };
+    loop {
         let connection = {
             let _guard = connection_gate.lock().await;
             connect_hid_peer(local_address, remote_address, None).await
         };
         match connection {
             Ok((control, interrupt)) => {
+                let snapshot = match wait_for_central_host_role(&adapter_name, &peer).await {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        drop(control);
+                        drop(interrupt);
+                        crate::diagnostics::error(format!(
+                            "trackpad-hid peer={peer} direction=outbound state=role-repair error={error:#}"
+                        ));
+                        if let Err(disconnect_error) = device.disconnect().await {
+                            crate::diagnostics::error(format!(
+                                "trackpad-hid peer={peer} direction=outbound state=role-repair-disconnect-failed error={disconnect_error:?}"
+                            ));
+                        }
+                        tokio::time::sleep(HOST_ROLE_REPAIR_DELAY).await;
+                        continue;
+                    }
+                };
+                println!(
+                    "trackpad-hid peer={peer} handle=0x{:04x} role=central authenticated={} encrypted={} state=verified",
+                    snapshot.handle, snapshot.authenticated, snapshot.encrypted
+                );
                 let id = session::next_session_id();
                 let started = Instant::now();
                 let (packet_tx, packet_rx) = mpsc::unbounded_channel();
@@ -1285,6 +1358,41 @@ mod tests {
             virtual_control_response(&[0x43, 0xf1], &mut state),
             Some(vec![0xa3, 0xf1, 0x01, 0xdb, 0x00, 0x4b, 0x00])
         );
+    }
+
+    #[test]
+    fn recorded_macos_initialization_is_source_independent() {
+        let mut state = VirtualControlState::default();
+        let requests: &[&[u8]] = &[
+            &[0x53, 0xf1, 0x02, 0x01],
+            &[0x41, 0x90],
+            &[0x53, 0xff, 0x34],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0x01],
+            &[0x43, 0xf1],
+            &[0x53, 0xff, 0xe0],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0xdb],
+            &[0x43, 0xf1],
+            &[0x53, 0xff, 0x14],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0xc5],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0xbc],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0xb8],
+            &[0x43, 0xf0],
+            &[0x53, 0xff, 0xbb],
+            &[0x43, 0xf0],
+            &[0x53, 0xf2, 0x21, 0x01],
+        ];
+
+        for request in requests {
+            assert!(
+                virtual_control_response(request, &mut state).is_some(),
+                "recorded macOS request requires a physical source: {request:02x?}"
+            );
+        }
     }
 
     #[test]
