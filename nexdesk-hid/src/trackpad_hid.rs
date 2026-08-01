@@ -32,7 +32,6 @@ const TRACKPAD_DEVICE_CLASS: &str = "0x002580";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 const ROUTE_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const TRACKPAD_FORWARD_INTERVAL: Duration = Duration::from_micros(16_667);
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -856,15 +855,8 @@ async fn handle_routed_interrupt(
         return;
     }
     let mut buffer = [0_u8; 512];
-    let mut received_count = 0_u64;
     let mut sent_count = 0_u64;
-    let mut coalesced_count = 0_u64;
     let mut latency = ForwardLatencyStats::default();
-    let mut coalescer = NativeReportCoalescer::default();
-    let mut pending = None;
-    let mut forward_tick = tokio::time::interval(TRACKPAD_FORWARD_INTERVAL);
-    forward_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    forward_tick.tick().await;
     loop {
         tokio::select! {
             result = socket.recv(&mut buffer) => match result {
@@ -878,109 +870,30 @@ async fn handle_routed_interrupt(
                     return;
                 }
             },
-            _ = forward_tick.tick() => {
-                if let Some(packet) = pending.take() {
-                    if !send_routed_packet(
-                        &socket,
-                        &peer,
-                        packet,
-                        &mut sent_count,
-                        &mut latency,
-                    ).await {
-                        return;
-                    }
-                }
-            }
             packet = packets.recv() => match packet {
                 Some(packet) => {
-                    received_count += 1;
-                    if coalescer.should_send_immediately(&packet.bytes) {
-                        if pending.take().is_some() {
-                            coalesced_count += 1;
-                        }
-                        if !send_routed_packet(
-                            &socket,
-                            &peer,
-                            packet,
-                            &mut sent_count,
-                            &mut latency,
-                        ).await {
-                            return;
-                        }
-                    } else if pending.replace(packet).is_some() {
-                        coalesced_count += 1;
+                    let send_started = Instant::now();
+                    let queue_delay = send_started.saturating_duration_since(packet.received_at);
+                    if let Err(error) = socket.send(&packet.bytes).await {
+                        eprintln!("trackpad-hid peer={peer} channel=interrupt send_error={error}");
+                        return;
                     }
-                    if should_log_report_count(received_count) {
+                    let send_delay = send_started.elapsed();
+                    let total_delay = packet.received_at.elapsed();
+                    sent_count += 1;
+                    latency.record(queue_delay, send_delay, total_delay);
+                    if should_log_report_count(sent_count) {
                         println!(
-                            "trackpad-hid peer={peer} channel=interrupt reports_received={received_count} reports_sent={sent_count} reports_coalesced={coalesced_count} pending={}",
-                            u8::from(pending.is_some()),
+                            "trackpad-hid peer={peer} channel=interrupt reports_sent={sent_count} {}",
+                            latency.summary()
                         );
+                        latency.clear();
                     }
                 }
                 None => return,
             }
         }
     }
-}
-
-async fn send_routed_packet(
-    socket: &SeqPacket,
-    peer: &str,
-    packet: RoutedPacket,
-    sent_count: &mut u64,
-    latency: &mut ForwardLatencyStats,
-) -> bool {
-    let send_started = Instant::now();
-    let queue_delay = send_started.saturating_duration_since(packet.received_at);
-    if let Err(error) = socket.send(&packet.bytes).await {
-        eprintln!("trackpad-hid peer={peer} channel=interrupt send_error={error}");
-        return false;
-    }
-    let send_delay = send_started.elapsed();
-    let total_delay = packet.received_at.elapsed();
-    *sent_count += 1;
-    latency.record(queue_delay, send_delay, total_delay);
-    if should_log_report_count(*sent_count) {
-        println!(
-            "trackpad-hid peer={peer} channel=interrupt reports_sent={sent_count} {}",
-            latency.summary()
-        );
-        latency.clear();
-    }
-    true
-}
-
-#[derive(Default)]
-struct NativeReportCoalescer {
-    last_state: Option<Vec<u8>>,
-}
-
-impl NativeReportCoalescer {
-    fn should_send_immediately(&mut self, packet: &[u8]) -> bool {
-        let Some(state) = native_report_state(packet) else {
-            return true;
-        };
-        if self.last_state.as_ref() == Some(&state) {
-            return false;
-        }
-        self.last_state = Some(state);
-        true
-    }
-}
-
-fn native_report_state(packet: &[u8]) -> Option<Vec<u8>> {
-    if packet.len() < 5 || packet[..2] != [0xa1, 0x31] || !(packet.len() - 5).is_multiple_of(9) {
-        return None;
-    }
-    let touches = (packet.len() - 5) / 9;
-    let mut state = Vec::with_capacity(2 + touches * 2);
-    state.push(packet[2] & 0x01);
-    state.push(touches as u8);
-    for touch in packet[5..].chunks_exact(9) {
-        state.push(touch[8] & 0x0f);
-        state.push(touch[3] & 0xc0);
-    }
-    Some(state)
 }
 
 #[derive(Default)]
@@ -1221,35 +1134,6 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
-    }
-
-    fn native_packet(click: u8, touches: &[(u8, u8)], coordinate: u8) -> Vec<u8> {
-        let mut packet = vec![0xa1, 0x31, click, 0x00, 0x00];
-        for (id, state) in touches {
-            let mut touch = [0_u8; 9];
-            touch[0] = coordinate;
-            touch[3] = *state;
-            touch[8] = *id;
-            packet.extend_from_slice(&touch);
-        }
-        packet
-    }
-
-    #[test]
-    fn coalesces_only_stable_native_coordinate_frames() {
-        let mut coalescer = NativeReportCoalescer::default();
-        assert!(coalescer.should_send_immediately(&native_packet(0, &[(3, 0x80)], 1)));
-        assert!(!coalescer.should_send_immediately(&native_packet(0, &[(3, 0x80)], 2)));
-        assert!(coalescer.should_send_immediately(&native_packet(1, &[(3, 0x80)], 3)));
-        assert!(coalescer.should_send_immediately(&native_packet(1, &[(3, 0x80), (4, 0x80)], 4,)));
-        assert!(coalescer.should_send_immediately(TRACKPAD_RELEASE_PACKET));
-    }
-
-    #[test]
-    fn never_coalesces_unknown_interrupt_reports() {
-        let mut coalescer = NativeReportCoalescer::default();
-        assert!(coalescer.should_send_immediately(&[0xa1, 0x90, 0x00, 0x64]));
-        assert!(coalescer.should_send_immediately(&[0xa1, 0x31, 0x00]));
     }
 
     #[test]
