@@ -286,6 +286,11 @@ async fn serve_routing_loop(
     println!("trackpad-route selected={selected} state=initial");
 
     let connection_gate = Arc::new(tokio::sync::Mutex::new(()));
+    let selected_address = destinations
+        .get(&selected)
+        .expect("selected destination was validated")
+        .clone();
+    let (selected_host_tx, selected_host_rx) = watch::channel(selected_address);
     let trackpad_address = options.trackpad;
     let (source_event_tx, mut source_event_rx) = mpsc::unbounded_channel();
     let (source_tx, source_rx) = watch::channel::<Option<PhysicalSender>>(None);
@@ -308,6 +313,7 @@ async fn serve_routing_loop(
             next_connection_id.clone(),
             peer_event_tx.clone(),
             source_rx.clone(),
+            selected_host_rx.clone(),
             connection_gate.clone(),
         ));
     }
@@ -338,8 +344,9 @@ async fn serve_routing_loop(
                     let (packet_tx, packet_rx) = mpsc::unbounded_channel();
                     peers.insert(peer.clone(), PeerChannel { id, packets: packet_tx });
                     let disconnected_tx = peer_event_tx.clone();
+                    let selected_host_rx = selected_host_rx.clone();
                     tokio::spawn(async move {
-                        handle_routed_interrupt(socket, peer.clone(), packet_rx).await;
+                        handle_routed_interrupt(socket, peer.clone(), packet_rx, selected_host_rx).await;
                         let _ = disconnected_tx.send(PeerEvent::Disconnected { address: peer, id });
                     });
                 }
@@ -386,6 +393,7 @@ async fn serve_routing_loop(
                         }
                         selected = label;
                         if let Some(address) = destinations.get(&selected) {
+                            selected_host_tx.send_replace(address.clone());
                             dispatch_packet(
                                 &mut peers,
                                 address,
@@ -514,7 +522,7 @@ async fn run_physical_connection(
     events: &mpsc::UnboundedSender<SourceEvent>,
     peer: &str,
 ) {
-    force_active_link(&interrupt, peer, "source-interrupt");
+    configure_link_power(&interrupt, peer, "source-interrupt", true);
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
@@ -603,6 +611,7 @@ async fn maintain_outbound_host(
     next_connection_id: Arc<AtomicU64>,
     peer_events: mpsc::UnboundedSender<PeerEvent>,
     mut source_rx: watch::Receiver<Option<PhysicalSender>>,
+    selected_host_rx: watch::Receiver<String>,
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 ) {
     let peer = remote_address.to_string();
@@ -633,7 +642,12 @@ async fn maintain_outbound_host(
                 println!("trackpad-hid peer={peer} channels=control,interrupt direction=outbound state=connected");
                 tokio::select! {
                     _ = handle_host_control(control, peer.clone(), source_rx.clone()) => {}
-                    _ = handle_routed_interrupt(interrupt, peer.clone(), packet_rx) => {}
+                    _ = handle_routed_interrupt(
+                        interrupt,
+                        peer.clone(),
+                        packet_rx,
+                        selected_host_rx.clone(),
+                    ) => {}
                 }
                 let _ = peer_events.send(PeerEvent::Disconnected {
                     address: peer.clone(),
@@ -827,7 +841,7 @@ async fn handle_host_control(
 }
 
 async fn handle_transport_interrupt(socket: SeqPacket, peer: String) {
-    force_active_link(&socket, &peer, "host-interrupt");
+    configure_link_power(&socket, &peer, "host-interrupt", true);
     if socket.send(TRACKPAD_RELEASE_PACKET).await.is_err() {
         return;
     }
@@ -848,8 +862,14 @@ async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
     mut packets: mpsc::UnboundedReceiver<RoutedPacket>,
+    mut selected_host_rx: watch::Receiver<String>,
 ) {
-    force_active_link(&socket, &peer, "host-interrupt");
+    configure_link_power(
+        &socket,
+        &peer,
+        "host-interrupt",
+        is_selected_host(&peer, selected_host_rx.borrow().as_str()),
+    );
     if let Err(error) = socket.send(TRACKPAD_RELEASE_PACKET).await {
         eprintln!("trackpad-hid peer={peer} channel=interrupt initialization_error={error}");
         return;
@@ -870,6 +890,17 @@ async fn handle_routed_interrupt(
                     return;
                 }
             },
+            changed = selected_host_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                configure_link_power(
+                    &socket,
+                    &peer,
+                    "host-interrupt",
+                    is_selected_host(&peer, selected_host_rx.borrow().as_str()),
+                );
+            }
             packet = packets.recv() => match packet {
                 Some(packet) => {
                     let send_started = Instant::now();
@@ -944,13 +975,22 @@ fn should_log_report_count(count: u64) -> bool {
     count == 1 || count.is_multiple_of(256)
 }
 
-fn force_active_link(socket: &SeqPacket, peer: &str, channel: &str) {
-    match socket.as_ref().set_power_forced_active(true) {
-        Ok(()) => println!(
-            "trackpad-hid peer={peer} channel={channel} power=force-active state=configured"
-        ),
+fn is_selected_host(peer: &str, selected_host: &str) -> bool {
+    peer == selected_host
+}
+
+fn configure_link_power(socket: &SeqPacket, peer: &str, channel: &str, force_active: bool) {
+    let policy = if force_active {
+        "force-active"
+    } else {
+        "allow-saving"
+    };
+    match socket.as_ref().set_power_forced_active(force_active) {
+        Ok(()) => {
+            println!("trackpad-hid peer={peer} channel={channel} power={policy} state=configured")
+        }
         Err(error) => {
-            eprintln!("trackpad-hid peer={peer} channel={channel} power=force-active error={error}")
+            eprintln!("trackpad-hid peer={peer} channel={channel} power={policy} error={error}")
         }
     }
 }
@@ -1134,6 +1174,12 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn only_the_selected_host_uses_the_active_power_policy() {
+        assert!(is_selected_host("left-address", "left-address"));
+        assert!(!is_selected_host("right-address", "left-address"));
     }
 
     #[test]
