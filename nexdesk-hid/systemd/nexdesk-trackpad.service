@@ -1,7 +1,8 @@
 [Unit]
 Description=Nexdesk isolated native Magic Trackpad switch
 After=bluetooth.service nexdesk-hid.service
-Requires=bluetooth.service nexdesk-hid.service
+Requires=bluetooth.service
+Wants=nexdesk-hid.service
 
 [Service]
 Type=simple

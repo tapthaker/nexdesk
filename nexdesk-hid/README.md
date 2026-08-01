@@ -87,6 +87,8 @@ NEXDESK_ROUTER_HOST=nexdesk-pi NEXDESK_ENABLE_TRACKPAD=1 \
 
 The persistent trackpad route uses the UB500 `6C:4C:BC:B5:44:FE`, physical A1535 `00:81:2A:90:96:9A`, and the same left/right host addresses as the keyboard. Before every service start, `nexdesk-trackpad-link-mode` resolves the UB500's current `hciN` name from its permanent address, applies the `CENTRAL,ACCEPT` Classic link mode, and removes `RSWITCH` from the default link policy. This keeps the physical Trackpad and both host links in one UB500-led piconet across reboot and service restart.
 
+The Trackpad unit wants and starts after the keyboard router, but does not require its continuous lifetime. Restarting the keyboard therefore cannot tear down healthy Trackpad source or host channels; the Trackpad temporarily retains its previous selection while the route-state file is republished.
+
 See [`docs/trackpad-proxy.md`](docs/trackpad-proxy.md) for the control-plane/data-plane invariants, unresolved protocol questions, and acceptance gates.
 
 ## Stability diagnostics
