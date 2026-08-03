@@ -7,6 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::mpsc;
+
 use crate::diagnostics;
 
 const AF_BLUETOOTH: libc::c_int = 31;
@@ -112,6 +114,18 @@ pub struct ConnectionSnapshot {
     pub encrypted: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkFault {
+    pub peer: String,
+    pub handle: u16,
+    pub event: &'static str,
+    pub status: u8,
+}
+
+pub struct Monitor {
+    pub link_faults: mpsc::UnboundedReceiver<LinkFault>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HciEvent {
     ConnectionRequest {
@@ -194,14 +208,16 @@ struct MonitorState {
     adapter: String,
     links: BTreeMap<u16, LinkState>,
     inbound_requests: BTreeSet<String>,
+    link_faults: mpsc::UnboundedSender<LinkFault>,
 }
 
 impl MonitorState {
-    fn new(adapter: String) -> Self {
+    fn new(adapter: String, link_faults: mpsc::UnboundedSender<LinkFault>) -> Self {
         Self {
             adapter,
             links: BTreeMap::new(),
             inbound_requests: BTreeSet::new(),
+            link_faults,
         }
     }
 
@@ -398,6 +414,7 @@ impl MonitorState {
             }
             HciEvent::EncryptionKeyRefreshComplete { status, handle } => {
                 self.log_handle_status("encryption-key-refresh", handle, status, "");
+                self.notify_link_fault("encryption-key-refresh", handle, status);
             }
             HciEvent::RoleChange { status, peer, role } => {
                 if status == 0 {
@@ -456,6 +473,24 @@ impl MonitorState {
         }
     }
 
+    fn notify_link_fault(&self, event: &'static str, handle: u16, status: u8) {
+        if status == 0 {
+            return;
+        }
+        let Some(link) = self.links.get(&handle) else {
+            return;
+        };
+        if link.transport != "bredr-acl" {
+            return;
+        }
+        let _ = self.link_faults.send(LinkFault {
+            peer: link.peer.clone(),
+            handle,
+            event,
+            status,
+        });
+    }
+
     fn log_handle_status(&self, event: &str, handle: u16, status: u8, extra: &str) {
         let peer = self
             .links
@@ -479,25 +514,31 @@ pub fn connection_snapshot(adapter: &str, peer: &str) -> io::Result<Option<Conne
     Ok(snapshot_for_peer(&connections, peer))
 }
 
-pub fn start(adapter: &str) {
+pub fn start(adapter: &str) -> Monitor {
+    let (link_faults_tx, link_faults_rx) = mpsc::unbounded_channel();
     let index = match adapter_index(adapter) {
         Ok(index) => index,
         Err(error) => {
             diagnostics::error(format!(
                 "bluetooth-monitor adapter={adapter} state=unavailable error={error:?}"
             ));
-            return;
+            return Monitor {
+                link_faults: link_faults_rx,
+            };
         }
     };
     let adapter = adapter.to_owned();
     let initial = open_monitor(index);
     if let Err(error) = thread::Builder::new()
         .name(format!("hci-monitor-{index}"))
-        .spawn(move || monitor_forever(adapter, index, initial))
+        .spawn(move || monitor_forever(adapter, index, initial, link_faults_tx))
     {
         diagnostics::error(format!(
             "bluetooth-monitor adapter=hci{index} state=unavailable error={error:?}"
         ));
+    }
+    Monitor {
+        link_faults: link_faults_rx,
     }
 }
 
@@ -505,11 +546,12 @@ fn monitor_forever(
     adapter: String,
     index: u16,
     mut monitor: io::Result<(OwnedFd, Vec<HciConnectionInfo>)>,
+    link_faults: mpsc::UnboundedSender<LinkFault>,
 ) {
     loop {
         match monitor {
             Ok((socket, connections)) => {
-                let mut state = MonitorState::new(adapter.clone());
+                let mut state = MonitorState::new(adapter.clone(), link_faults.clone());
                 state.seed(&connections);
                 diagnostics::event(format!(
                     "bluetooth-monitor adapter={} state=active seeded_links={} source=raw-hci-events",
@@ -1045,6 +1087,45 @@ mod tests {
         assert_eq!(status_name(0x13), "remote-user-terminated-connection");
         assert_eq!(status_name(0x16), "local-host-terminated-connection");
         assert_eq!(status_name(0x3d), "connection-terminated-mic-failure");
+    }
+
+    #[test]
+    fn reports_failed_classic_key_refreshes_as_link_faults() {
+        let (faults_tx, mut faults_rx) = mpsc::unbounded_channel();
+        let mut state = MonitorState::new("hci1".to_owned(), faults_tx);
+        state.seed(&[HciConnectionInfo {
+            handle: 8,
+            address: BdAddr {
+                bytes: [0x9a, 0x96, 0x90, 0x2a, 0x81, 0x00],
+            },
+            link_type: 0x01,
+            outbound: 1,
+            state: 1,
+            link_mode: HCI_LM_CENTRAL | HCI_LM_AUTHENTICATED | HCI_LM_ENCRYPTED,
+        }]);
+
+        state.apply(HciEvent::EncryptionKeyRefreshComplete {
+            status: 0,
+            handle: 8,
+        });
+        assert!(matches!(
+            faults_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        state.apply(HciEvent::EncryptionKeyRefreshComplete {
+            status: 0x22,
+            handle: 8,
+        });
+        assert_eq!(
+            faults_rx.try_recv(),
+            Ok(LinkFault {
+                peer: "00:81:2A:90:96:9A".to_owned(),
+                handle: 8,
+                event: "encryption-key-refresh",
+                status: 0x22,
+            })
+        );
     }
 
     #[test]

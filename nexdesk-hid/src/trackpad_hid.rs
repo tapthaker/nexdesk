@@ -78,7 +78,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .await
         .wrap_err("failed to connect to BlueZ")?;
     let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
-    crate::hci_monitor::start(&adapter_name);
+    let _link_faults = crate::hci_monitor::start(&adapter_name).link_faults;
     let acl_completion_monitor = routing.as_ref().map(|routing| {
         crate::hci_latency::start(
             &adapter_name,
