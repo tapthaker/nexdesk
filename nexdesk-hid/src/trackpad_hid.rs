@@ -37,6 +37,11 @@ const HOST_ROLE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const HOST_ROLE_REPAIR_DELAY: Duration = Duration::from_millis(250);
 const PHYSICAL_INBOUND_GRACE: Duration = Duration::from_millis(250);
 const PHYSICAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+const PHYSICAL_LINK_RECOVERY_ATTEMPTS: u8 = 2;
+const PHYSICAL_LINK_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PHYSICAL_LINK_CLEAR_TIMEOUT: Duration = Duration::from_secs(2);
+const PHYSICAL_LINK_CLEAR_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const TRACKPAD_ADAPTER_RESET_DELAY: Duration = Duration::from_secs(1);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
 const BACKLOG_EVIDENCE_HELPER: &str = "/usr/local/libexec/nexdesk-capture-backlog-evidence";
 const BACKLOG_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -78,7 +83,7 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
         .await
         .wrap_err("failed to connect to BlueZ")?;
     let adapter_name = resolve_adapter_name(&session, &options.adapter).await?;
-    let _link_faults = crate::hci_monitor::start(&adapter_name).link_faults;
+    let link_faults = crate::hci_monitor::start(&adapter_name).link_faults;
     let acl_completion_monitor = routing.as_ref().map(|routing| {
         crate::hci_latency::start(
             &adapter_name,
@@ -186,7 +191,11 @@ async fn serve_async(options: ServerOptions, routing: Option<RoutingOptions>) ->
             &adapter_name,
             address,
             routing,
-            acl_completion_monitor.expect("routed Trackpad requires ACL completion telemetry"),
+            RoutingMonitors {
+                link_faults,
+                acl_completion: acl_completion_monitor
+                    .expect("routed Trackpad requires ACL completion telemetry"),
+            },
         )
         .await?;
     } else {
@@ -413,6 +422,7 @@ impl Default for NativeReportFlow {
 enum SourceEvent {
     Packet(RoutedPacket),
     Disconnected,
+    AdapterResetRequired(crate::hci_monitor::LinkFault),
 }
 
 enum InboundSourceChannel {
@@ -513,6 +523,32 @@ struct OutboundHostOptions {
     connection_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
+struct RoutingMonitors {
+    link_faults: mpsc::UnboundedReceiver<crate::hci_monitor::LinkFault>,
+    acl_completion: crate::hci_latency::CompletionMonitor,
+}
+
+struct PhysicalTrackpadOptions {
+    adapter_name: String,
+    device: bluer::Device,
+    local_address: Address,
+    trackpad_address: Address,
+    events: mpsc::UnboundedSender<SourceEvent>,
+    source_tx: watch::Sender<Option<PhysicalSender>>,
+    inbound: mpsc::UnboundedReceiver<InboundSourceChannel>,
+    connection_gate: Arc<tokio::sync::Mutex<()>>,
+    link_faults: mpsc::UnboundedReceiver<crate::hci_monitor::LinkFault>,
+}
+
+struct PhysicalConnectionOptions<'a> {
+    events: &'a mpsc::UnboundedSender<SourceEvent>,
+    peer: &'a str,
+    source_handle: Option<u16>,
+    link_faults: &'a mut mpsc::UnboundedReceiver<crate::hci_monitor::LinkFault>,
+    session_id: u64,
+    direction: &'static str,
+}
+
 async fn serve_routing_loop(
     control: &SeqPacketListener,
     interrupt: &SeqPacketListener,
@@ -520,13 +556,17 @@ async fn serve_routing_loop(
     adapter_name: &str,
     local_address: Address,
     options: RoutingOptions,
-    acl_completion_monitor: crate::hci_latency::CompletionMonitor,
+    monitors: RoutingMonitors,
 ) -> Result<()> {
+    let RoutingMonitors {
+        link_faults,
+        acl_completion,
+    } = monitors;
     let crate::hci_latency::CompletionMonitor {
         samples: mut acl_completion_rx,
         forwarded_reports,
         generation: mut completion_monitor_generation_rx,
-    } = acl_completion_monitor;
+    } = acl_completion;
     let initial_monitor_generation = *completion_monitor_generation_rx.borrow_and_update();
     let mut completion_monitor_generation_open = true;
     let mut report_flow_enabled = initial_monitor_generation == 1;
@@ -563,6 +603,9 @@ async fn serve_routing_loop(
 
     let connection_gate = Arc::new(tokio::sync::Mutex::new(()));
     let trackpad_address = options.trackpad;
+    let trackpad_device = adapter
+        .device(trackpad_address)
+        .wrap_err("failed to access the physical trackpad BlueZ device")?;
     let (source_event_tx, mut source_event_rx) = mpsc::unbounded_channel();
     let (source_tx, source_rx) = watch::channel::<Option<PhysicalSender>>(None);
     let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
@@ -584,14 +627,17 @@ async fn serve_routing_loop(
             connection_gate: connection_gate.clone(),
         }));
     }
-    tokio::spawn(maintain_physical_trackpad(
+    tokio::spawn(maintain_physical_trackpad(PhysicalTrackpadOptions {
+        adapter_name: adapter_name.to_owned(),
+        device: trackpad_device,
         local_address,
         trackpad_address,
-        source_event_tx,
+        events: source_event_tx,
         source_tx,
-        inbound_source_rx,
-        connection_gate.clone(),
-    ));
+        inbound: inbound_source_rx,
+        connection_gate: connection_gate.clone(),
+        link_faults,
+    }));
 
     let mut peers = BTreeMap::new();
     let mut acl_completion_monitor_open = true;
@@ -688,6 +734,14 @@ async fn serve_routing_loop(
                             "physical-disconnect",
                         );
                     }
+                }
+                Some(SourceEvent::AdapterResetRequired(fault)) => {
+                    power_cycle_trackpad_adapter(adapter, adapter_name, &fault).await?;
+                    bail!(
+                        "restarting after resetting {adapter_name} for physical trackpad link fault {} status 0x{:02x}",
+                        fault.event,
+                        fault.status
+                    );
                 }
                 None => bail!("physical trackpad connection manager stopped unexpectedly"),
             },
@@ -921,14 +975,18 @@ fn read_route_state(path: &Path) -> Result<String> {
     Ok(label.to_owned())
 }
 
-async fn maintain_physical_trackpad(
-    local_address: Address,
-    trackpad_address: Address,
-    events: mpsc::UnboundedSender<SourceEvent>,
-    source_tx: watch::Sender<Option<PhysicalSender>>,
-    mut inbound: mpsc::UnboundedReceiver<InboundSourceChannel>,
-    connection_gate: Arc<tokio::sync::Mutex<()>>,
-) {
+async fn maintain_physical_trackpad(options: PhysicalTrackpadOptions) {
+    let PhysicalTrackpadOptions {
+        adapter_name,
+        device,
+        local_address,
+        trackpad_address,
+        events,
+        source_tx,
+        mut inbound,
+        connection_gate,
+        mut link_faults,
+    } = options;
     let peer = trackpad_address.to_string();
     let mut queued_inbound = None;
     loop {
@@ -945,17 +1003,29 @@ async fn maintain_physical_trackpad(
                 .await
             }
         };
+        let mut recovery_fault = None;
         match connection {
             Ok((control, interrupt, direction)) => {
                 let session_id = session::next_session_id();
                 println!("trackpad-source peer={peer} session={session_id} channels=control,interrupt direction={direction} state=connected");
                 match enable_multitouch(&control).await {
                     Ok(()) => {
+                        let source_handle = physical_source_handle(&adapter_name, &peer);
                         let (request_tx, request_rx) = mpsc::channel(16);
                         source_tx.send_replace(Some(request_tx));
                         println!("trackpad-source peer={peer} session={session_id} mode=native-multitouch state=connected");
-                        run_physical_connection(
-                            control, interrupt, request_rx, &events, &peer, session_id, direction,
+                        recovery_fault = run_physical_connection(
+                            control,
+                            interrupt,
+                            request_rx,
+                            PhysicalConnectionOptions {
+                                events: &events,
+                                peer: &peer,
+                                source_handle,
+                                link_faults: &mut link_faults,
+                                session_id,
+                                direction,
+                            },
                         )
                         .await;
                     }
@@ -975,6 +1045,12 @@ async fn maintain_physical_trackpad(
         source_tx.send_replace(None);
         if events.send(SourceEvent::Disconnected).is_err() {
             return;
+        }
+        if let Some(fault) = recovery_fault {
+            if !recover_physical_link(&adapter_name, &device, &peer, &fault).await {
+                let _ = events.send(SourceEvent::AdapterResetRequired(fault));
+                return;
+            }
         }
         queued_inbound = receive_inbound_during_retry(&mut inbound, &peer).await;
     }
@@ -1106,11 +1182,16 @@ async fn run_physical_connection(
     control: SeqPacket,
     interrupt: SeqPacket,
     requests: mpsc::Receiver<PhysicalRequest>,
-    events: &mpsc::UnboundedSender<SourceEvent>,
-    peer: &str,
-    session_id: u64,
-    direction: &'static str,
-) {
+    options: PhysicalConnectionOptions<'_>,
+) -> Option<crate::hci_monitor::LinkFault> {
+    let PhysicalConnectionOptions {
+        events,
+        peer,
+        source_handle,
+        link_faults,
+        session_id,
+        direction,
+    } = options;
     let started = Instant::now();
     let mut lifecycle =
         ChannelLifecycle::new("trackpad-source", peer, session_id, "interrupt", direction);
@@ -1118,6 +1199,7 @@ async fn run_physical_connection(
     let mut interrupt_buffer = [0_u8; 512];
     let mut report_count = 0_u64;
     let mut observed_report_ids = BTreeSet::new();
+    let mut link_faults_open = true;
     let control_worker = run_physical_control(control, requests, peer, session_id, direction);
     tokio::pin!(control_worker);
     loop {
@@ -1154,7 +1236,7 @@ async fn run_physical_connection(
                     "interrupt",
                     &exit,
                 );
-                return;
+                return None;
             },
             control_exit = &mut control_worker => {
                 lifecycle.finish(ChannelExit::normal("paired-channel-ended"));
@@ -1167,10 +1249,147 @@ async fn run_physical_connection(
                     "control",
                     &control_exit,
                 );
-                return;
+                return None;
+            },
+            fault = link_faults.recv(), if link_faults_open => match fault {
+                Some(fault) if link_fault_matches_session(&fault, peer, source_handle) => {
+                    let exit = lifecycle.finish(ChannelExit::error(
+                        "hci-link-fault",
+                        format!(
+                            "event={} handle=0x{:04x} status_code=0x{:02x}",
+                            fault.event, fault.handle, fault.status
+                        ),
+                    ));
+                    session::log_paired_disconnect(
+                        "trackpad-source",
+                        peer,
+                        session_id,
+                        direction,
+                        started,
+                        "hci-monitor",
+                        &exit,
+                    );
+                    return Some(fault);
+                }
+                Some(_) => {}
+                None => link_faults_open = false,
             },
         }
     }
+}
+
+fn physical_source_handle(adapter_name: &str, peer: &str) -> Option<u16> {
+    match crate::hci_monitor::connection_snapshot(adapter_name, peer) {
+        Ok(Some(snapshot)) => Some(snapshot.handle),
+        Ok(None) => {
+            crate::diagnostics::error(format!(
+                "trackpad-source peer={peer} state=link-handle-unavailable adapter={adapter_name} cause=connection-absent"
+            ));
+            None
+        }
+        Err(error) => {
+            crate::diagnostics::error(format!(
+                "trackpad-source peer={peer} state=link-handle-unavailable adapter={adapter_name} error={error:?}"
+            ));
+            None
+        }
+    }
+}
+
+fn link_fault_matches_session(
+    fault: &crate::hci_monitor::LinkFault,
+    peer: &str,
+    source_handle: Option<u16>,
+) -> bool {
+    fault.peer.eq_ignore_ascii_case(peer)
+        && source_handle.is_some_and(|handle| fault.handle == handle)
+}
+
+async fn recover_physical_link(
+    adapter_name: &str,
+    device: &bluer::Device,
+    peer: &str,
+    fault: &crate::hci_monitor::LinkFault,
+) -> bool {
+    crate::diagnostics::error(format!(
+        "trackpad-source peer={peer} handle=0x{:04x} state=recovery-started cause={} status_code=0x{:02x} action=disconnect-source-acl",
+        fault.handle, fault.event, fault.status
+    ));
+    for attempt in 1..=PHYSICAL_LINK_RECOVERY_ATTEMPTS {
+        match tokio::time::timeout(PHYSICAL_LINK_DISCONNECT_TIMEOUT, device.disconnect()).await {
+            Ok(Ok(())) => crate::diagnostics::event(format!(
+                "trackpad-source peer={peer} handle=0x{:04x} state=recovery-disconnect-returned attempt={attempt} result=success",
+                fault.handle
+            )),
+            Ok(Err(error)) => crate::diagnostics::error(format!(
+                "trackpad-source peer={peer} handle=0x{:04x} state=recovery-disconnect-returned attempt={attempt} result=error error={error:?}",
+                fault.handle
+            )),
+            Err(_) => crate::diagnostics::error(format!(
+                "trackpad-source peer={peer} handle=0x{:04x} state=recovery-disconnect-returned attempt={attempt} result=timeout timeout_ms={}",
+                fault.handle,
+                PHYSICAL_LINK_DISCONNECT_TIMEOUT.as_millis()
+            )),
+        }
+        if wait_for_source_handle_clear(adapter_name, peer, fault.handle).await {
+            crate::diagnostics::event(format!(
+                "trackpad-source peer={peer} handle=0x{:04x} state=recovery-complete action=reconnect-source attempts={attempt}",
+                fault.handle
+            ));
+            return true;
+        }
+    }
+    crate::diagnostics::error(format!(
+        "trackpad-source peer={peer} handle=0x{:04x} state=recovery-failed cause=source-acl-remained action=reset-trackpad-adapter attempts={PHYSICAL_LINK_RECOVERY_ATTEMPTS}",
+        fault.handle
+    ));
+    false
+}
+
+async fn wait_for_source_handle_clear(adapter_name: &str, peer: &str, handle: u16) -> bool {
+    let deadline = Instant::now() + PHYSICAL_LINK_CLEAR_TIMEOUT;
+    loop {
+        match crate::hci_monitor::connection_snapshot(adapter_name, peer) {
+            Ok(snapshot) if !snapshot_has_handle(snapshot, handle) => return true,
+            Ok(_) | Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(PHYSICAL_LINK_CLEAR_POLL_INTERVAL).await;
+    }
+}
+
+fn snapshot_has_handle(
+    snapshot: Option<crate::hci_monitor::ConnectionSnapshot>,
+    handle: u16,
+) -> bool {
+    snapshot.is_some_and(|snapshot| snapshot.handle == handle)
+}
+
+async fn power_cycle_trackpad_adapter(
+    adapter: &bluer::Adapter,
+    adapter_name: &str,
+    fault: &crate::hci_monitor::LinkFault,
+) -> Result<()> {
+    crate::diagnostics::error(format!(
+        "trackpad-source peer={} handle=0x{:04x} state=adapter-recovery-started adapter={adapter_name} cause={} status_code=0x{:02x} action=power-cycle keyboard_adapter_affected=false",
+        fault.peer, fault.handle, fault.event, fault.status
+    ));
+    adapter
+        .set_powered(false)
+        .await
+        .wrap_err_with(|| format!("failed to power off {adapter_name} for link recovery"))?;
+    tokio::time::sleep(TRACKPAD_ADAPTER_RESET_DELAY).await;
+    adapter
+        .set_powered(true)
+        .await
+        .wrap_err_with(|| format!("failed to power on {adapter_name} after link recovery"))?;
+    crate::diagnostics::event(format!(
+        "trackpad-source peer={} state=adapter-recovery-complete adapter={adapter_name} action=restart-service keyboard_adapter_affected=false",
+        fault.peer
+    ));
+    Ok(())
 }
 
 async fn run_physical_control(
@@ -2149,6 +2368,52 @@ mod tests {
         std::fs::write(&path, "right\n").unwrap();
         assert_eq!(read_route_state(&path).unwrap(), "right");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn link_faults_target_only_the_current_physical_session() {
+        let fault = crate::hci_monitor::LinkFault {
+            peer: "00:81:2A:90:96:9A".to_owned(),
+            handle: 8,
+            event: "encryption-key-refresh",
+            status: 0x22,
+        };
+
+        assert!(link_fault_matches_session(
+            &fault,
+            "00:81:2a:90:96:9a",
+            Some(8)
+        ));
+        assert!(!link_fault_matches_session(
+            &fault,
+            "00:81:2A:90:96:9A",
+            Some(9)
+        ));
+        assert!(!link_fault_matches_session(
+            &fault,
+            "E8:BF:B8:59:59:06",
+            Some(8)
+        ));
+        assert!(!link_fault_matches_session(
+            &fault,
+            "00:81:2A:90:96:9A",
+            None
+        ));
+    }
+
+    #[test]
+    fn source_recovery_waits_only_for_the_failed_handle() {
+        let old = crate::hci_monitor::ConnectionSnapshot {
+            handle: 8,
+            role: crate::hci_monitor::ConnectionRole::Central,
+            authenticated: true,
+            encrypted: true,
+        };
+        let replacement = crate::hci_monitor::ConnectionSnapshot { handle: 9, ..old };
+
+        assert!(snapshot_has_handle(Some(old), 8));
+        assert!(!snapshot_has_handle(Some(replacement), 8));
+        assert!(!snapshot_has_handle(None, 8));
     }
 
     #[tokio::test]

@@ -97,6 +97,19 @@ Backlog detection evaluates only the selected host and resets partial evidence a
 
 A detected incident first runs `/usr/local/libexec/nexdesk-capture-backlog-evidence`. The helper writes a payload-free bundle under `/var/lib/nexdesk-hid/backlog-incidents`, verifies its internal checksums, writes a bundle SHA-256 sidecar, and retains the newest six bundles. No automatic ACL disconnect follows the capture. A production incident showed that a targeted reconnect creates a visible host outage, so detection remains evidence-only; the completion-gated admission window is the non-disruptive mitigation.
 
+## Physical source-link recovery
+
+A failed BR/EDR encryption-key refresh is different from host backlog. Linux logs the nonzero Encryption Key Refresh Complete event but does not turn it into a normal BR/EDR disconnect, so the A1535 can stop producing reports while its ACL and both L2CAP sockets remain falsely connected. The router accepts this fault only when its peer and handle match the active physical-source session.
+
+Recovery first sends a no-contact release to the selected host and closes only the physical source channels. It then calls BlueZ `Device1.Disconnect`, which is defined to terminate the low-level ACL even when profiles do not disconnect cleanly, and waits for the exact failed handle to disappear. The source-only operation is attempted twice with bounded deadlines; healthy Omarchy and Mac host ACLs remain connected.
+
+If the same failed handle survives both attempts, the router power-cycles only the dedicated Trackpad adapter and exits with failure so systemd rebuilds the Trackpad sessions. This fallback temporarily reconnects the two Trackpad host links, but it never powers down the onboard keyboard controller, edits a bond, opens pairing, or restarts BlueZ. Inspect an automatic recovery with:
+
+```bash
+sudo journalctl -u nexdesk-trackpad.service \
+  -g 'hci-link-fault|recovery-(started|complete|failed)|adapter-recovery'
+```
+
 Do not issue one-shot `HCI_Flush` on the UB500. A no-load command completed normally, but a captured command with one pending Mac report emitted `Flush Occurred`, returned the packet credit, and then omitted the mandatory command-complete event. Linux reported `command tx timeout` and USB-reset the RTL8761BU about three seconds later, dropping every UB500 ACL. This is distinct from the already rejected automatic-flush timeout and demonstrates that the advertised command is unsafe in this firmware under load.
 
 ## Safe SliceMK bond recovery
