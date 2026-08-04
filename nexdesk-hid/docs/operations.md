@@ -99,6 +99,17 @@ A detected incident first runs `/usr/local/libexec/nexdesk-capture-backlog-evide
 
 ## Physical source-link recovery
 
+An orderly service stop or Pi reboot runs `nexdesk-trackpad-source-disconnect` before the Trackpad process exits. The helper resolves the UB500 by permanent address, asks BlueZ to disconnect only the physical A1535, and waits for that device object to report disconnected. This prevents a sleeping Trackpad from retaining a stale source session while the UB500 resets. The helper treats an absent adapter or already-disconnected source as a successful no-op, is bounded by the unit's five-second stop timeout, and never targets the keyboard controller or either host-facing Trackpad ACL.
+
+After an unclean power loss, first preserve diagnostics if all ACLs look connected but native `0x31` reports do not resume. Recover only the physical source without restarting either router:
+
+```bash
+sudo /usr/local/libexec/nexdesk-trackpad-source-disconnect \
+  6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A
+```
+
+The running Trackpad process reconnects the source automatically. If the A1535 still emits only its `0x90` status report after a new encrypted session, power-cycle the physical Trackpad once; do not remove bonds or restart the keyboard service.
+
 A failed BR/EDR encryption-key refresh is different from host backlog. Linux logs the nonzero Encryption Key Refresh Complete event but does not turn it into a normal BR/EDR disconnect, so the A1535 can stop producing reports while its ACL and both L2CAP sockets remain falsely connected. The router accepts this fault only when its peer and handle match the active physical-source session.
 
 Recovery first sends a no-contact release to the selected host and closes only the physical source channels. It then calls BlueZ `Device1.Disconnect`, which is defined to terminate the low-level ACL even when profiles do not disconnect cleanly, and waits for the exact failed handle to disappear. The source-only operation is attempted twice with bounded deadlines; healthy Omarchy and Mac host ACLs remain connected.

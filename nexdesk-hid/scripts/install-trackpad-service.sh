@@ -11,6 +11,8 @@ scp "$CRATE_DIR/scripts/bluez-device-id.sh" \
     "$HOST:/tmp/nexdesk-bluez-device-id"
 scp "$CRATE_DIR/scripts/trackpad-link-mode.sh" \
     "$HOST:/tmp/nexdesk-trackpad-link-mode"
+scp "$CRATE_DIR/scripts/trackpad-source-disconnect.sh" \
+    "$HOST:/tmp/nexdesk-trackpad-source-disconnect"
 scp "$CRATE_DIR/scripts/capture-backlog-evidence.sh" \
     "$HOST:/tmp/nexdesk-capture-backlog-evidence"
 ssh "$HOST" 'set -e
@@ -26,10 +28,13 @@ ssh "$HOST" 'set -e
         /usr/local/libexec/nexdesk-bluez-device-id
     sudo install -m 0755 /tmp/nexdesk-trackpad-link-mode \
         /usr/local/libexec/nexdesk-trackpad-link-mode
+    sudo install -m 0755 /tmp/nexdesk-trackpad-source-disconnect \
+        /usr/local/libexec/nexdesk-trackpad-source-disconnect
     sudo install -m 0755 /tmp/nexdesk-capture-backlog-evidence \
         /usr/local/libexec/nexdesk-capture-backlog-evidence
     rm -f /tmp/nexdesk-trackpad.service /tmp/nexdesk-bluez-device-id \
         /tmp/nexdesk-trackpad-link-mode \
+        /tmp/nexdesk-trackpad-source-disconnect \
         /tmp/nexdesk-capture-backlog-evidence
     sudo systemctl daemon-reload
     if [ "$was_active" = 1 ]; then

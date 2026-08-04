@@ -8,6 +8,8 @@ Wants=nexdesk-hid.service
 Type=simple
 ExecStartPre=/usr/local/libexec/nexdesk-trackpad-link-mode 6C:4C:BC:B5:44:FE
 ExecStart=/usr/local/bin/nexdesk-hid trackpad-route --adapter 6C:4C:BC:B5:44:FE --trackpad 00:81:2A:90:96:9A --left-host E8:BF:B8:59:59:06 --right-host 68:5E:DD:55:7F:56 --route-state /run/nexdesk-hid/selected
+ExecStop=/usr/local/libexec/nexdesk-trackpad-source-disconnect 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A
+TimeoutStopSec=5
 Restart=on-failure
 RestartSec=3
 
