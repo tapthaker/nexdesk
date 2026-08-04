@@ -99,7 +99,7 @@ A detected incident first runs `/usr/local/libexec/nexdesk-capture-backlog-evide
 
 ## Physical source-link recovery
 
-An orderly service stop or Pi reboot runs `nexdesk-trackpad-source-disconnect` before the Trackpad process exits. The helper resolves the UB500 by permanent address, asks BlueZ to disconnect only the physical A1535, and waits for that device object to report disconnected. This prevents a sleeping Trackpad from retaining a stale source session while the UB500 resets. The helper treats an absent adapter or already-disconnected source as a successful no-op, is bounded by the unit's five-second stop timeout, and never targets the keyboard controller or either host-facing Trackpad ACL.
+On an orderly service stop or Pi reboot, systemd terminates the Trackpad process first so Linux closes both physical HID L2CAP channels. Its post-stop `nexdesk-trackpad-source-disconnect` cleanup then resolves the UB500 by permanent address, asks BlueZ to disconnect only any remaining physical A1535 ACL, waits for that device object to report disconnected, and holds the unit for a two-second Trackpad settle interval before shutdown can reset the UB500. This prevents a sleeping Trackpad from retaining a stale source session across the radio reset. The helper treats an absent adapter or already-disconnected source as a successful no-op, is bounded by the unit's eight-second stop timeout, and never targets the keyboard controller or either host-facing Trackpad ACL.
 
 After an unclean power loss, first preserve diagnostics if all ACLs look connected but native `0x31` reports do not resume. Recover only the physical source without restarting either router:
 

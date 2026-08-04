@@ -19,6 +19,7 @@ HCICONFIG=${NEXDESK_HCICONFIG:-hciconfig}
 BUSCTL=${NEXDESK_BUSCTL:-busctl}
 SLEEP=${NEXDESK_SLEEP:-sleep}
 POLL_ATTEMPTS=${NEXDESK_DISCONNECT_POLL_ATTEMPTS:-40}
+SETTLE_SECONDS=2
 
 if [[ ! $POLL_ATTEMPTS =~ ^[1-9][0-9]*$ ]]; then
     echo "NEXDESK_DISCONNECT_POLL_ATTEMPTS must be a positive integer" >&2
@@ -51,14 +52,18 @@ if ! connected=$(
     "$BUSCTL" --system get-property \
         org.bluez "$device_path" org.bluez.Device1 Connected 2>/dev/null
 ); then
-    printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected cause=device-unavailable\n' \
-        "$adapter_name" "$normalized_adapter" "$normalized_trackpad"
+    "$SLEEP" "$SETTLE_SECONDS"
+    printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected cause=device-unavailable settle_seconds=%s\n' \
+        "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
+        "$SETTLE_SECONDS"
     exit 0
 fi
 
 if [[ $connected != 'b true' ]]; then
-    printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected\n' \
-        "$adapter_name" "$normalized_adapter" "$normalized_trackpad"
+    "$SLEEP" "$SETTLE_SECONDS"
+    printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected settle_seconds=%s\n' \
+        "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
+        "$SETTLE_SECONDS"
     exit 0
 fi
 
@@ -73,13 +78,17 @@ for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
         "$BUSCTL" --system get-property \
             org.bluez "$device_path" org.bluez.Device1 Connected 2>/dev/null
     ); then
-        printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected cause=device-removed\n' \
-            "$adapter_name" "$normalized_adapter" "$normalized_trackpad"
+        "$SLEEP" "$SETTLE_SECONDS"
+        printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected cause=device-removed settle_seconds=%s\n' \
+            "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
+            "$SETTLE_SECONDS"
         exit 0
     fi
     if [[ $connected != 'b true' ]]; then
-        printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected\n' \
-            "$adapter_name" "$normalized_adapter" "$normalized_trackpad"
+        "$SLEEP" "$SETTLE_SECONDS"
+        printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected settle_seconds=%s\n' \
+            "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
+            "$SETTLE_SECONDS"
         exit 0
     fi
     "$SLEEP" 0.05

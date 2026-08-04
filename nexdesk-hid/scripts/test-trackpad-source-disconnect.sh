@@ -75,27 +75,30 @@ reset_fakes
 output=$(
     "$HELPER" 6c:4c:bc:b5:44:fe 00:81:2a:90:96:9a </dev/null
 )
-[[ $output == *"adapter=hci1 adapter_address=6C:4C:BC:B5:44:FE peer=00:81:2A:90:96:9A state=disconnected"* ]]
+[[ $output == *"adapter=hci1 adapter_address=6C:4C:BC:B5:44:FE peer=00:81:2A:90:96:9A state=disconnected settle_seconds=2"* ]]
 grep -Fq 'get-property org.bluez /org/bluez/hci1/dev_00_81_2A_90_96_9A org.bluez.Device1 Connected' "$FAKE_BUSCTL_LOG"
 grep -Fq 'call org.bluez /org/bluez/hci1/dev_00_81_2A_90_96_9A org.bluez.Device1 Disconnect' "$FAKE_BUSCTL_LOG"
+grep -Fxq '2' "$FAKE_SLEEP_LOG"
 
 reset_fakes
 export FAKE_CONNECTED=0
 output=$(
     "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A </dev/null
 )
-[[ $output == *"state=already-disconnected"* ]]
+[[ $output == *"state=already-disconnected settle_seconds=2"* ]]
 if grep -Fq ' call ' "$FAKE_BUSCTL_LOG"; then
     echo 'an already-disconnected source received a disconnect call' >&2
     exit 1
 fi
+grep -Fxq '2' "$FAKE_SLEEP_LOG"
 
 reset_fakes
 export FAKE_DEVICE_MISSING=1
 output=$(
     "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A </dev/null
 )
-[[ $output == *"state=already-disconnected cause=device-unavailable"* ]]
+[[ $output == *"state=already-disconnected cause=device-unavailable settle_seconds=2"* ]]
+grep -Fxq '2' "$FAKE_SLEEP_LOG"
 
 reset_fakes
 export FAKE_NO_TRACKPAD_ADAPTER=1
@@ -103,6 +106,10 @@ output=$(
     "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A </dev/null
 )
 [[ $output == *"state=skipped cause=adapter-unavailable"* ]]
+if [[ -e $FAKE_SLEEP_LOG ]]; then
+    echo 'an unavailable adapter unexpectedly entered the settle delay' >&2
+    exit 1
+fi
 
 reset_fakes
 export FAKE_DISCONNECT_FAILURE=1

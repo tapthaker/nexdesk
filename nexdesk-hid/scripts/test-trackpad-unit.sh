@@ -13,8 +13,12 @@ if grep -E '^Requires=.*nexdesk-hid\.service' "$UNIT" >/dev/null; then
     exit 1
 fi
 
-grep -Fxq 'ExecStop=/usr/local/libexec/nexdesk-trackpad-source-disconnect 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A' "$UNIT"
-grep -Fxq 'TimeoutStopSec=5' "$UNIT"
+grep -Fxq 'ExecStopPost=/usr/local/libexec/nexdesk-trackpad-source-disconnect 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A' "$UNIT"
+if grep -Eq '^ExecStop=' "$UNIT"; then
+    echo 'source cleanup must run after the Trackpad process closes its L2CAP channels' >&2
+    exit 1
+fi
+grep -Fxq 'TimeoutStopSec=8' "$UNIT"
 grep -Fq 'trackpad-source-disconnect.sh' "$INSTALLER"
 grep -Fq '/usr/local/libexec/nexdesk-trackpad-source-disconnect' "$INSTALLER"
 grep -Fq 'capture-backlog-evidence.sh' "$INSTALLER"
