@@ -9,16 +9,20 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 cat >"$TMP_DIR/hciconfig" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${1:-} != -a ]]; then
-    exit 2
-fi
-printf '%s\n' \
-    'hci0: Type: Primary  Bus: UART' \
-    '    BD Address: 88:A2:9E:5E:6D:88  ACL MTU: 1021:8'
-if [[ ${FAKE_NO_TRACKPAD_ADAPTER:-0} != 1 ]]; then
+printf '%s\n' "$*" >>"$FAKE_HCICONFIG_LOG"
+if [[ ${1:-} == -a ]]; then
     printf '%s\n' \
-        'hci1: Type: Primary  Bus: USB' \
-        '    BD Address: 6C:4C:BC:B5:44:FE  ACL MTU: 1021:6'
+        'hci0: Type: Primary  Bus: UART' \
+        '    BD Address: 88:A2:9E:5E:6D:88  ACL MTU: 1021:8'
+    if [[ ${FAKE_NO_TRACKPAD_ADAPTER:-0} != 1 ]]; then
+        printf '%s\n' \
+            'hci1: Type: Primary  Bus: USB' \
+            '    BD Address: 6C:4C:BC:B5:44:FE  ACL MTU: 1021:6'
+    fi
+elif [[ ${1:-} == hci1 && ${2:-} == down ]]; then
+    [[ ${FAKE_HCICONFIG_DOWN_FAILURE:-0} != 1 ]]
+else
+    exit 2
 fi
 EOF
 
@@ -50,25 +54,37 @@ case ${2:-} in
 esac
 EOF
 
+cat >"$TMP_DIR/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+[[ ${1:-} == is-system-running ]]
+printf '%s\n' "${FAKE_SYSTEM_STATE:-running}"
+EOF
+
 cat >"$TMP_DIR/sleep" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >>"$FAKE_SLEEP_LOG"
 EOF
-chmod 0755 "$TMP_DIR/hciconfig" "$TMP_DIR/busctl" "$TMP_DIR/sleep"
+chmod 0755 "$TMP_DIR/hciconfig" "$TMP_DIR/busctl" \
+    "$TMP_DIR/systemctl" "$TMP_DIR/sleep"
 
 export NEXDESK_HCICONFIG=$TMP_DIR/hciconfig
 export NEXDESK_BUSCTL=$TMP_DIR/busctl
+export NEXDESK_SYSTEMCTL=$TMP_DIR/systemctl
 export NEXDESK_SLEEP=$TMP_DIR/sleep
 export NEXDESK_DISCONNECT_POLL_ATTEMPTS=2
 export FAKE_BUSCTL_LOG=$TMP_DIR/busctl.log
+export FAKE_HCICONFIG_LOG=$TMP_DIR/hciconfig.log
 export FAKE_SLEEP_LOG=$TMP_DIR/sleep.log
 export FAKE_DISCONNECTED_MARKER=$TMP_DIR/disconnected
 
 reset_fakes() {
-    rm -f "$FAKE_BUSCTL_LOG" "$FAKE_SLEEP_LOG" "$FAKE_DISCONNECTED_MARKER"
+    rm -f "$FAKE_BUSCTL_LOG" "$FAKE_HCICONFIG_LOG" \
+        "$FAKE_SLEEP_LOG" "$FAKE_DISCONNECTED_MARKER"
     unset FAKE_CONNECTED FAKE_DEVICE_MISSING FAKE_DISCONNECT_FAILURE \
-        FAKE_STAYS_CONNECTED FAKE_NO_TRACKPAD_ADAPTER
+        FAKE_STAYS_CONNECTED FAKE_NO_TRACKPAD_ADAPTER \
+        FAKE_SYSTEM_STATE FAKE_HCICONFIG_DOWN_FAILURE
 }
 
 reset_fakes
@@ -90,6 +106,21 @@ if grep -Fq ' call ' "$FAKE_BUSCTL_LOG"; then
     echo 'an already-disconnected source received a disconnect call' >&2
     exit 1
 fi
+grep -Fxq '2' "$FAKE_SLEEP_LOG"
+if grep -Fxq 'hci1 down' "$FAKE_HCICONFIG_LOG"; then
+    echo 'a normal service stop unexpectedly powered down the adapter' >&2
+    exit 1
+fi
+
+reset_fakes
+export FAKE_CONNECTED=0
+export FAKE_SYSTEM_STATE=stopping
+output=$(
+    "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A </dev/null
+)
+[[ $output == *"trackpad-adapter-shutdown adapter=hci1 adapter_address=6C:4C:BC:B5:44:FE state=powered-down settle_seconds=2"* ]]
+[[ $output == *"state=already-disconnected settle_seconds=2"* ]]
+grep -Fxq 'hci1 down' "$FAKE_HCICONFIG_LOG"
 grep -Fxq '2' "$FAKE_SLEEP_LOG"
 
 reset_fakes
@@ -120,6 +151,18 @@ if "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A \
 fi
 grep -Fq 'failed to request physical Trackpad disconnect on hci1' \
     "$TMP_DIR/call-failure.err"
+
+reset_fakes
+export FAKE_CONNECTED=0
+export FAKE_SYSTEM_STATE=stopping
+export FAKE_HCICONFIG_DOWN_FAILURE=1
+if "$HELPER" 6C:4C:BC:B5:44:FE 00:81:2A:90:96:9A \
+    >"$TMP_DIR/down-failure.out" 2>"$TMP_DIR/down-failure.err"; then
+    echo 'failed adapter shutdown unexpectedly succeeded' >&2
+    exit 1
+fi
+grep -Fq 'failed to power down Trackpad adapter hci1 during shutdown' \
+    "$TMP_DIR/down-failure.err"
 
 reset_fakes
 export FAKE_STAYS_CONNECTED=1

@@ -17,6 +17,7 @@ done
 
 HCICONFIG=${NEXDESK_HCICONFIG:-hciconfig}
 BUSCTL=${NEXDESK_BUSCTL:-busctl}
+SYSTEMCTL=${NEXDESK_SYSTEMCTL:-systemctl}
 SLEEP=${NEXDESK_SLEEP:-sleep}
 POLL_ATTEMPTS=${NEXDESK_DISCONNECT_POLL_ATTEMPTS:-40}
 SETTLE_SECONDS=2
@@ -47,12 +48,29 @@ if [[ -z $adapter_name ]]; then
     exit 0
 fi
 
+quiesce_adapter() {
+    local system_state
+    system_state=$("$SYSTEMCTL" is-system-running 2>/dev/null || true)
+    if [[ $system_state == stopping ]]; then
+        if ! "$HCICONFIG" "$adapter_name" down; then
+            echo "failed to power down Trackpad adapter $adapter_name during shutdown" >&2
+            return 1
+        fi
+    fi
+
+    "$SLEEP" "$SETTLE_SECONDS"
+    if [[ $system_state == stopping ]]; then
+        printf 'trackpad-adapter-shutdown adapter=%s adapter_address=%s state=powered-down settle_seconds=%s\n' \
+            "$adapter_name" "$normalized_adapter" "$SETTLE_SECONDS"
+    fi
+}
+
 device_path="/org/bluez/$adapter_name/dev_${normalized_trackpad//:/_}"
 if ! connected=$(
     "$BUSCTL" --system get-property \
         org.bluez "$device_path" org.bluez.Device1 Connected 2>/dev/null
 ); then
-    "$SLEEP" "$SETTLE_SECONDS"
+    quiesce_adapter
     printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected cause=device-unavailable settle_seconds=%s\n' \
         "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
         "$SETTLE_SECONDS"
@@ -60,7 +78,7 @@ if ! connected=$(
 fi
 
 if [[ $connected != 'b true' ]]; then
-    "$SLEEP" "$SETTLE_SECONDS"
+    quiesce_adapter
     printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=already-disconnected settle_seconds=%s\n' \
         "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
         "$SETTLE_SECONDS"
@@ -78,14 +96,14 @@ for ((attempt = 1; attempt <= POLL_ATTEMPTS; attempt++)); do
         "$BUSCTL" --system get-property \
             org.bluez "$device_path" org.bluez.Device1 Connected 2>/dev/null
     ); then
-        "$SLEEP" "$SETTLE_SECONDS"
+        quiesce_adapter
         printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected cause=device-removed settle_seconds=%s\n' \
             "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
             "$SETTLE_SECONDS"
         exit 0
     fi
     if [[ $connected != 'b true' ]]; then
-        "$SLEEP" "$SETTLE_SECONDS"
+        quiesce_adapter
         printf 'trackpad-source-disconnect adapter=%s adapter_address=%s peer=%s state=disconnected settle_seconds=%s\n' \
             "$adapter_name" "$normalized_adapter" "$normalized_trackpad" \
             "$SETTLE_SECONDS"
