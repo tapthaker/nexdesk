@@ -1,15 +1,17 @@
 # Nexdesk HID Switch
 
-`nexdesk-hid` is a local, low-latency keyboard switch. It exclusively captures the SliceMK from Linux and forwards standard Bluetooth HID reports to one of two connected computers.
+`nexdesk-hid` is a local, low-latency HID input switch. It exclusively captures the SliceMK from Linux and proxies its native keyboard, Consumer Control, and mouse reports to one of two connected computers.
 
 ## Controls
 
 - Command/Super+`[` selects the left computer (Omarchy).
 - Command/Super+`]` selects the right computer (MacBook Air).
 
-The bracket press is consumed. Switching releases every key on the old destination, clears held-key state, and initializes the new destination with an all-keys-released report. Any key held during a switch must be released and pressed again.
+The bracket press is consumed. Switching releases keyboard, Consumer Control, and mouse-button state on the old destination, clears held input state, and initializes all three reports on the new destination. Any key or button held during a switch must be released and pressed again.
 
-Both outbound HID connections stay open, so switching does not wait for Bluetooth reconnection. Keyboard reports never travel over the network. The service atomically publishes the current destination to `/run/nexdesk-hid/selected` so an isolated trackpad service can follow the same manual selection.
+The router reads the SliceMK's native reports from `hidraw` without translating Linux input codes. It mirrors the source descriptor: report 1 is the keyboard, report 2 carries media keys such as volume, and report 3 carries mouse movement, buttons, and scrolling. All evdev interfaces belonging to the source are grabbed only to prevent duplicate local input.
+
+Both outbound HID connections stay open, so switching does not wait for Bluetooth reconnection. Input reports never travel over the network. The service atomically publishes the current destination to `/run/nexdesk-hid/selected` so an isolated trackpad service can follow the same manual selection.
 
 ## Active hardware
 
@@ -56,6 +58,8 @@ scripts/open-hid-pairing.sh
 ```
 
 Override the duration with `NEXDESK_HID_PAIRING_SECONDS`. The pairing server advertises `Nexdesk Keyboard` and remains active after discovery closes; the persistent switch resumes on reboot.
+
+Hosts cache the HID descriptor when pairing. A host previously paired to the keyboard-only descriptor must remove and pair `Nexdesk Keyboard` once after the raw-proxy upgrade before media keys or mouse reports will work. This host-side refresh does not require changing or re-pairing the SliceMK-to-Pi bond.
 
 BlueZ's Classic `input` plugin normally owns the HID control and interrupt PSMs. `systemd/bluetooth-nexdesk-hid.conf` disables only that plugin. BlueZ BLE HOG support remains enabled to receive the SliceMK.
 
@@ -136,10 +140,10 @@ sudo /usr/local/bin/nexdesk-hid route \
   --route-state /run/nexdesk-hid/selected
 ```
 
-Monitor SliceMK events without grabbing it:
+Monitor native SliceMK reports without grabbing it:
 
 ```bash
 sudo /usr/local/bin/nexdesk-hid input-monitor --hid-reports
 ```
 
-Event device numbers are unstable across Bluetooth reconnections. The switch therefore discovers the exact input name `SliceMK ErgoDox Keyboard` unless `--device` is supplied explicitly.
+Raw HID device numbers are unstable across Bluetooth reconnections. The switch therefore discovers the exact HID name `SliceMK ErgoDox` unless `--device` is supplied explicitly, then grabs every associated evdev interface by the source's physical and unique identities.

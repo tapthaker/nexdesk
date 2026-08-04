@@ -16,9 +16,9 @@ use color_eyre::eyre::{bail, eyre, Result, WrapErr};
 use tokio::sync::mpsc;
 
 use crate::{
-    hid::{KeyboardReport, KeyboardState, KEYBOARD_REPORT_DESCRIPTOR},
+    hid::{HidReport, SLICEMK_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
-    routing::{Destination, KeyRouting, KeyboardRouter, RouteAction},
+    routing::{Destination, HidRouter, ReportRouting, RouteAction},
     session::{self, ChannelExit, ChannelLifecycle},
 };
 
@@ -28,7 +28,7 @@ use crate::{
 const PROFILE_REGISTRATION_UUID: Uuid = Uuid::from_u128(0x4e65_7864_6573_6b2d_4849_442d_5052_4f46);
 const HID_CONTROL_PSM: u16 = 0x0011;
 const HID_INTERRUPT_PSM: u16 = 0x0013;
-const KEYBOARD_DEVICE_CLASS: &str = "0x002540";
+const HID_DEVICE_CLASS: &str = "0x0025C0";
 
 pub struct ServerOptions {
     pub adapter: String,
@@ -267,21 +267,21 @@ async fn serve_transport_loop(
 
 #[derive(Debug)]
 enum RouterEvent {
-    Key { code: u16, value: i32 },
+    Report(HidReport),
     InputConnected,
     InputDisconnected(String),
 }
 
 struct PeerChannel {
     id: u64,
-    reports: mpsc::UnboundedSender<KeyboardReport>,
+    reports: mpsc::UnboundedSender<HidReport>,
 }
 
 enum PeerEvent {
     Connected {
         address: String,
         id: u64,
-        reports: mpsc::UnboundedSender<KeyboardReport>,
+        reports: mpsc::UnboundedSender<HidReport>,
     },
     Disconnected {
         address: String,
@@ -307,7 +307,7 @@ async fn serve_routing_loop(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut router = KeyboardRouter::new(options.destinations)?;
+    let mut router = HidRouter::new(options.destinations)?;
     let initial_actions = router.select(&options.selected)?;
     if let Some(path) = options.route_state.as_deref() {
         publish_selected(path, &options.selected)?;
@@ -332,9 +332,9 @@ async fn serve_routing_loop(
                             .send(RouterEvent::InputConnected)
                             .map_err(|_| eyre!("keyboard router stopped"))
                     },
-                    move |code, value| {
+                    move |report| {
                         callback_tx
-                            .send(RouterEvent::Key { code, value })
+                            .send(RouterEvent::Report(report))
                             .map_err(|_| eyre!("keyboard router stopped"))
                     },
                 );
@@ -401,11 +401,11 @@ async fn serve_routing_loop(
                 None => bail!("Bluetooth host connection manager stopped unexpectedly"),
             },
             event = event_rx.recv() => match event {
-                Some(RouterEvent::Key { code, value }) => {
-                    match router.apply_linux_key_with_hotkeys(code, value)? {
-                        KeyRouting::None => {}
-                        KeyRouting::Report(action) => dispatch(&mut peers, action),
-                        KeyRouting::Force { label, actions } => {
+                Some(RouterEvent::Report(report)) => {
+                    match router.apply_report_with_hotkeys(report)? {
+                        ReportRouting::None => {}
+                        ReportRouting::Report(action) => dispatch(&mut peers, action),
+                        ReportRouting::Force { label, actions } => {
                             for action in actions {
                                 dispatch(&mut peers, action);
                             }
@@ -420,7 +420,7 @@ async fn serve_routing_loop(
                     println!("keyboard-route input=connected");
                 }
                 Some(RouterEvent::InputDisconnected(error)) => {
-                    if let Some(action) = router.release_selected() {
+                    for action in router.release_selected() {
                         dispatch(&mut peers, action);
                     }
                     crate::diagnostics::error(format!("keyboard-route input=waiting state=disconnected error={error:?}"));
@@ -614,11 +614,13 @@ async fn handle_interrupt(
         "interrupt",
         direction,
     );
-    let release_report = KeyboardState::default().release_all().interrupt_packet();
-    if let Err(error) = socket.send(&release_report).await {
-        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
+    for report in HidReport::neutral_reports() {
+        let packet = report.interrupt_packet();
+        if let Err(error) = socket.send(packet.as_slice()).await {
+            return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
+        }
+        lifecycle.sent(packet.len());
     }
-    lifecycle.sent(release_report.len());
 
     let mut buffer = [0_u8; 64];
     loop {
@@ -638,7 +640,7 @@ async fn handle_interrupt(
 async fn handle_routed_interrupt(
     socket: SeqPacket,
     peer: String,
-    mut reports: mpsc::UnboundedReceiver<KeyboardReport>,
+    mut reports: mpsc::UnboundedReceiver<HidReport>,
     session_id: u64,
     direction: &'static str,
 ) -> ChannelExit {
@@ -649,11 +651,13 @@ async fn handle_routed_interrupt(
         "interrupt",
         direction,
     );
-    let release_report = KeyboardReport::default().interrupt_packet();
-    if let Err(error) = socket.send(&release_report).await {
-        return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
+    for report in HidReport::neutral_reports() {
+        let packet = report.interrupt_packet();
+        if let Err(error) = socket.send(packet.as_slice()).await {
+            return lifecycle.finish(ChannelExit::error("initialization-send-error", error));
+        }
+        lifecycle.sent(packet.len());
     }
-    lifecycle.sent(release_report.len());
 
     let mut buffer = [0_u8; 64];
     loop {
@@ -671,7 +675,7 @@ async fn handle_routed_interrupt(
             report = reports.recv() => match report {
                 Some(report) => {
                     let packet = report.interrupt_packet();
-                    if let Err(error) = socket.send(&packet).await {
+                    if let Err(error) = socket.send(packet.as_slice()).await {
                         return lifecycle.finish(ChannelExit::error("send-error", error));
                     }
                     lifecycle.sent(packet.len());
@@ -692,18 +696,18 @@ fn log_interrupt_input(peer: &str, packet: &[u8]) {
 
 fn set_device_class(adapter: &str) -> Result<()> {
     let status = Command::new("hciconfig")
-        .args([adapter, "class", KEYBOARD_DEVICE_CLASS])
+        .args([adapter, "class", HID_DEVICE_CLASS])
         .status()
         .wrap_err("failed to run hciconfig; install the BlueZ utilities")?;
     if !status.success() {
-        bail!("hciconfig failed to set {adapter} device class to {KEYBOARD_DEVICE_CLASS}");
+        bail!("hciconfig failed to set {adapter} device class to {HID_DEVICE_CLASS}");
     }
     Ok(())
 }
 
 fn service_record(product: &str) -> String {
     let product = xml_escape(product);
-    let descriptor = KEYBOARD_REPORT_DESCRIPTOR
+    let descriptor = SLICEMK_REPORT_DESCRIPTOR
         .iter()
         .map(|byte| format!("{byte:02X}"))
         .collect::<String>();
@@ -723,11 +727,11 @@ fn service_record(product: &str) -> String {
     <sequence><uuid value="0x0011" /></sequence>
   </sequence></sequence></attribute>
   <attribute id="0x0100"><text value="{product}" /></attribute>
-  <attribute id="0x0101"><text value="Manual Bluetooth keyboard switch" /></attribute>
+  <attribute id="0x0101"><text value="Manual Bluetooth HID input switch" /></attribute>
   <attribute id="0x0102"><text value="Nexdesk" /></attribute>
   <attribute id="0x0200"><uint16 value="0x0100" /></attribute>
   <attribute id="0x0201"><uint16 value="0x0111" /></attribute>
-  <attribute id="0x0202"><uint8 value="0x40" /></attribute>
+  <attribute id="0x0202"><uint8 value="0xC0" /></attribute>
   <attribute id="0x0203"><uint8 value="0x00" /></attribute>
   <attribute id="0x0204"><boolean value="true" /></attribute>
   <attribute id="0x0205"><boolean value="true" /></attribute>
@@ -785,12 +789,16 @@ mod tests {
     }
 
     #[test]
-    fn service_record_contains_hid_channels_and_descriptor() {
+    fn service_record_contains_composite_hid_descriptor() {
         let record = service_record("Nexdesk Keyboard");
         assert!(record.contains("0x0011"));
         assert!(record.contains("0x0013"));
         assert!(record.contains("05010906A1018501"));
+        assert!(record.contains("050C0901A1018502"));
+        assert!(record.contains("05010902A1018503"));
+        assert!(record.contains("id=\"0x0202\"><uint8 value=\"0xC0\""));
         assert!(record.contains("Nexdesk Keyboard"));
+        assert_eq!(HID_DEVICE_CLASS, "0x0025C0");
     }
 
     #[test]

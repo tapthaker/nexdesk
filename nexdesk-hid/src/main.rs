@@ -15,11 +15,11 @@ use bluer::Address;
 use bluetooth_hid::{RoutingOptions, ServerOptions};
 use clap::{Parser, Subcommand};
 use color_eyre::eyre::Result;
-use input::{CaptureOptions, MonitorOptions, DEFAULT_KEYBOARD_NAME};
+use input::{CaptureOptions, MonitorOptions, DEFAULT_HID_NAME};
 use routing::Destination;
 
 #[derive(Debug, Parser)]
-#[command(version, about = "Low-latency manual Bluetooth HID keyboard switch")]
+#[command(version, about = "Low-latency manual Bluetooth HID input switch")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -37,12 +37,12 @@ enum Command {
         #[arg(long, default_value = "Nexdesk Keyboard")]
         alias: String,
 
-        /// Input event device path; omit to discover the device by name.
+        /// Raw HID device path; omit to discover the device by name.
         #[arg(long)]
         device: Option<PathBuf>,
 
-        /// Exact input device name used for automatic discovery.
-        #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
+        /// Exact raw HID name used for automatic discovery.
+        #[arg(long, default_value = DEFAULT_HID_NAME)]
         name: String,
 
         /// Bluetooth address selected by Command/Super+[.
@@ -119,21 +119,21 @@ enum Command {
         pairing_seconds: Option<NonZeroU32>,
     },
 
-    /// Print SliceMK events without taking exclusive control of the keyboard.
+    /// Print native SliceMK reports without taking exclusive control of the device.
     InputMonitor {
-        /// Input event device path; omit to discover the device by name.
+        /// Raw HID device path; omit to discover the device by name.
         #[arg(long)]
         device: Option<PathBuf>,
 
-        /// Exact input device name used for automatic discovery.
-        #[arg(long, default_value = DEFAULT_KEYBOARD_NAME)]
+        /// Exact raw HID name used for automatic discovery.
+        #[arg(long, default_value = DEFAULT_HID_NAME)]
         name: String,
 
-        /// Stop after this many key press, release, or repeat events.
+        /// Stop after this many native HID reports.
         #[arg(long)]
         events: Option<NonZeroU32>,
 
-        /// Also print each encoded Bluetooth HID report.
+        /// Also print the bytes of each native HID report.
         #[arg(long)]
         hid_reports: bool,
     },
@@ -275,7 +275,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(adapter, "hci0");
-                assert_eq!(name, DEFAULT_KEYBOARD_NAME);
+                assert_eq!(name, DEFAULT_HID_NAME);
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
                 assert_eq!(selected, "left");

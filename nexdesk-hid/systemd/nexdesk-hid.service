@@ -1,5 +1,5 @@
 [Unit]
-Description=Nexdesk manual Bluetooth HID keyboard switch
+Description=Nexdesk manual Bluetooth HID input switch
 After=bluetooth.service
 Requires=bluetooth.service
 

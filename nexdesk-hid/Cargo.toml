@@ -3,7 +3,7 @@ name = "nexdesk-hid"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Low-latency manual Bluetooth HID keyboard switch"
+description = "Low-latency manual Bluetooth HID input switch"
 license = "MIT"
 
 [dependencies]
