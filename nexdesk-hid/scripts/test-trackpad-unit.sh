@@ -23,5 +23,7 @@ grep -Fq 'trackpad-source-disconnect.sh' "$INSTALLER"
 grep -Fq '/usr/local/libexec/nexdesk-trackpad-source-disconnect' "$INSTALLER"
 grep -Fq 'capture-backlog-evidence.sh' "$INSTALLER"
 grep -Fq '/usr/local/libexec/nexdesk-capture-backlog-evidence' "$INSTALLER"
+grep -Fq 'recover-inactive-host.sh' "$INSTALLER"
+grep -Fq '/usr/local/libexec/nexdesk-recover-inactive-host' "$INSTALLER"
 
 printf 'trackpad unit dependency tests passed\n'

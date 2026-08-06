@@ -15,6 +15,8 @@ scp "$CRATE_DIR/scripts/trackpad-source-disconnect.sh" \
     "$HOST:/tmp/nexdesk-trackpad-source-disconnect"
 scp "$CRATE_DIR/scripts/capture-backlog-evidence.sh" \
     "$HOST:/tmp/nexdesk-capture-backlog-evidence"
+scp "$CRATE_DIR/scripts/recover-inactive-host.sh" \
+    "$HOST:/tmp/nexdesk-recover-inactive-host"
 ssh "$HOST" 'set -e
     was_active=0
     if sudo systemctl is-active --quiet nexdesk-trackpad.service; then
@@ -32,10 +34,13 @@ ssh "$HOST" 'set -e
         /usr/local/libexec/nexdesk-trackpad-source-disconnect
     sudo install -m 0755 /tmp/nexdesk-capture-backlog-evidence \
         /usr/local/libexec/nexdesk-capture-backlog-evidence
+    sudo install -m 0755 /tmp/nexdesk-recover-inactive-host \
+        /usr/local/libexec/nexdesk-recover-inactive-host
     rm -f /tmp/nexdesk-trackpad.service /tmp/nexdesk-bluez-device-id \
         /tmp/nexdesk-trackpad-link-mode \
         /tmp/nexdesk-trackpad-source-disconnect \
-        /tmp/nexdesk-capture-backlog-evidence
+        /tmp/nexdesk-capture-backlog-evidence \
+        /tmp/nexdesk-recover-inactive-host
     sudo systemctl daemon-reload
     if [ "$was_active" = 1 ]; then
         sudo systemctl start nexdesk-trackpad.service

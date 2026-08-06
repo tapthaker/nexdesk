@@ -45,6 +45,8 @@ const TRACKPAD_ADAPTER_RESET_DELAY: Duration = Duration::from_secs(1);
 const INBOUND_CHANNEL_PAIR_TIMEOUT: Duration = Duration::from_secs(1);
 const BACKLOG_EVIDENCE_HELPER: &str = "/usr/local/libexec/nexdesk-capture-backlog-evidence";
 const BACKLOG_EVIDENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const HOST_RECOVERY_HELPER: &str = "/usr/local/libexec/nexdesk-recover-inactive-host";
+const HOST_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const COMPLETION_MONITOR_START_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_NATIVE_REPORTS_IN_FLIGHT: usize = 5;
 const FLOW_LOG_INTERVAL: u64 = 256;
@@ -512,6 +514,23 @@ enum PeerEvent {
     },
 }
 
+#[derive(Debug)]
+enum HostRecoveryOutcome {
+    Complete(String),
+    Deferred(String),
+}
+
+#[derive(Debug)]
+enum BacklogRecoveryEvent {
+    EvidenceVerified {
+        peer: String,
+    },
+    Finished {
+        peer: String,
+        result: std::result::Result<HostRecoveryOutcome, String>,
+    },
+}
+
 struct OutboundHostOptions {
     adapter: bluer::Adapter,
     adapter_name: String,
@@ -611,6 +630,9 @@ async fn serve_routing_loop(
     let (inbound_source_tx, inbound_source_rx) = mpsc::unbounded_channel();
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
+    let (backlog_recovery_tx, mut backlog_recovery_rx) = mpsc::unbounded_channel();
+    let mut pending_recoveries = BTreeSet::new();
+    let mut recoveries_in_progress = BTreeSet::new();
     let mut report_flows = destinations
         .values()
         .map(|peer| (peer.clone(), NativeReportFlow::default()))
@@ -795,7 +817,7 @@ async fn serve_routing_loop(
                                 selected_peer,
                                 backlog_clock.elapsed(),
                             ) {
-                                handle_backlog_assessment(assessment);
+                                handle_backlog_assessment(assessment, &backlog_recovery_tx);
                             }
                         }
                     }
@@ -809,6 +831,53 @@ async fn serve_routing_loop(
                             "bluetooth-acl-monitor state=stopped cause=sample-channel-closed action=native-passthrough"
                         );
                     }
+                }
+            }
+            recovery = backlog_recovery_rx.recv() => {
+                match recovery {
+                    Some(BacklogRecoveryEvent::EvidenceVerified { peer }) => {
+                        if destinations.values().any(|configured| configured == &peer) {
+                            pending_recoveries.insert(peer.clone());
+                            crate::diagnostics::event(format!(
+                                "trackpad-backlog peer={peer} state=recovery-pending action=wait-for-route-away scope=keyboard,trackpad"
+                            ));
+                            let selected_peer = destinations
+                                .get(&selected)
+                                .expect("selected destination must remain configured");
+                            start_pending_host_recoveries(
+                                &mut pending_recoveries,
+                                &mut recoveries_in_progress,
+                                selected_peer,
+                                &selected,
+                                &backlog_recovery_tx,
+                            );
+                        } else {
+                            crate::diagnostics::error(format!(
+                                "trackpad-backlog peer={peer} state=recovery-deferred cause=unknown-destination"
+                            ));
+                        }
+                    }
+                    Some(BacklogRecoveryEvent::Finished { peer, result }) => {
+                        recoveries_in_progress.remove(&peer);
+                        pending_recoveries.remove(&peer);
+                        match result {
+                            Ok(HostRecoveryOutcome::Complete(summary)) => {
+                                crate::diagnostics::event(format!(
+                                    "trackpad-backlog peer={peer} state=recovery-complete {summary}"
+                                ));
+                            }
+                            Ok(HostRecoveryOutcome::Deferred(summary)) => {
+                                pending_recoveries.insert(peer.clone());
+                                crate::diagnostics::event(format!(
+                                    "trackpad-backlog peer={peer} state=recovery-pending action=wait-for-route-away cause=route-changed {summary}"
+                                ));
+                            }
+                            Err(error) => crate::diagnostics::error(format!(
+                                "trackpad-backlog peer={peer} state=recovery-failed action=none error={error}"
+                            )),
+                        }
+                    }
+                    None => bail!("trackpad backlog recovery coordinator stopped unexpectedly"),
                 }
             }
             _ = route_poll.tick() => {
@@ -834,6 +903,16 @@ async fn serve_routing_loop(
                             );
                         }
                         println!("trackpad-route selected={selected} source=route-state state=switched");
+                        let selected_peer = destinations
+                            .get(&selected)
+                            .expect("selected destination must remain configured");
+                        start_pending_host_recoveries(
+                            &mut pending_recoveries,
+                            &mut recoveries_in_progress,
+                            selected_peer,
+                            &selected,
+                            &backlog_recovery_tx,
+                        );
                     }
                     Ok(_) => {}
                     Err(error) => crate::diagnostics::error(format!(
@@ -849,7 +928,10 @@ async fn serve_routing_loop(
     }
 }
 
-fn handle_backlog_assessment(assessment: crate::backlog::Assessment) {
+fn handle_backlog_assessment(
+    assessment: crate::backlog::Assessment,
+    recovery_events: &mpsc::UnboundedSender<BacklogRecoveryEvent>,
+) {
     match assessment {
         crate::backlog::Assessment::Suspected(metrics) => {
             log_backlog_metrics("suspected", "continue-observation", &metrics, false);
@@ -859,7 +941,7 @@ fn handle_backlog_assessment(assessment: crate::backlog::Assessment) {
         }
         crate::backlog::Assessment::Detected(metrics) => {
             log_backlog_metrics("detected", "capture-evidence", &metrics, true);
-            tokio::spawn(prepare_backlog_incident(metrics));
+            tokio::spawn(prepare_backlog_incident(metrics, recovery_events.clone()));
         }
     }
 }
@@ -887,17 +969,27 @@ fn log_backlog_metrics(
     }
 }
 
-async fn prepare_backlog_incident(metrics: crate::backlog::WindowMetrics) {
+async fn prepare_backlog_incident(
+    metrics: crate::backlog::WindowMetrics,
+    recovery_events: mpsc::UnboundedSender<BacklogRecoveryEvent>,
+) {
     match capture_backlog_evidence(&metrics).await {
         Ok(evidence) => {
             crate::diagnostics::event(format!(
                 "trackpad-backlog peer={} state=evidence-verified {evidence}",
                 metrics.peer
             ));
-            crate::diagnostics::error(format!(
-                "trackpad-backlog peer={} state=recovery-deferred action=none cause=no-safe-nondisruptive-queue-purge",
-                metrics.peer
-            ));
+            if recovery_events
+                .send(BacklogRecoveryEvent::EvidenceVerified {
+                    peer: metrics.peer.clone(),
+                })
+                .is_err()
+            {
+                crate::diagnostics::error(format!(
+                    "trackpad-backlog peer={} state=recovery-deferred cause=coordinator-unavailable",
+                    metrics.peer
+                ));
+            }
         }
         Err(error) => crate::diagnostics::error(format!(
             "trackpad-backlog peer={} state=recovery-deferred cause=evidence-capture-failed error={error:#}",
@@ -941,6 +1033,74 @@ fn backlog_evidence_args(metrics: &crate::backlog::WindowMetrics) -> [String; 7]
         duration_us(metrics.maximum).to_string(),
         metrics.consecutive_severe_windows.to_string(),
     ]
+}
+
+fn take_inactive_recoveries(
+    pending: &mut BTreeSet<String>,
+    in_progress: &BTreeSet<String>,
+    selected_peer: &str,
+) -> Vec<String> {
+    let ready = pending
+        .iter()
+        .filter(|peer| peer.as_str() != selected_peer && !in_progress.contains(*peer))
+        .cloned()
+        .collect::<Vec<_>>();
+    for peer in &ready {
+        pending.remove(peer);
+    }
+    ready
+}
+
+fn start_pending_host_recoveries(
+    pending: &mut BTreeSet<String>,
+    in_progress: &mut BTreeSet<String>,
+    selected_peer: &str,
+    selected_label: &str,
+    recovery_events: &mpsc::UnboundedSender<BacklogRecoveryEvent>,
+) {
+    for peer in take_inactive_recoveries(pending, in_progress, selected_peer) {
+        in_progress.insert(peer.clone());
+        crate::diagnostics::event(format!(
+            "trackpad-backlog peer={peer} state=recovery-started action=disconnect-inactive-host-links scope=keyboard,trackpad"
+        ));
+        let events = recovery_events.clone();
+        let expected_route = selected_label.to_owned();
+        tokio::spawn(async move {
+            let result = recover_inactive_host(&peer, &expected_route)
+                .await
+                .map_err(|error| format!("{error:#}"));
+            let _ = events.send(BacklogRecoveryEvent::Finished { peer, result });
+        });
+    }
+}
+
+async fn recover_inactive_host(peer: &str, expected_route: &str) -> Result<HostRecoveryOutcome> {
+    let mut command = tokio::process::Command::new(HOST_RECOVERY_HELPER);
+    command.args([peer, expected_route]).kill_on_drop(true);
+    let output = tokio::time::timeout(HOST_RECOVERY_TIMEOUT, command.output())
+        .await
+        .wrap_err("timed out recovering inactive host links")?
+        .wrap_err("failed to execute inactive host recovery helper")?;
+    if !output.status.success() {
+        bail!(
+            "inactive host recovery helper exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let output = String::from_utf8(output.stdout)
+        .wrap_err("inactive host recovery helper returned non-UTF-8 output")?;
+    parse_host_recovery_output(output.trim())
+}
+
+fn parse_host_recovery_output(output: &str) -> Result<HostRecoveryOutcome> {
+    if output.starts_with("host-recovery state=deferred ") {
+        return Ok(HostRecoveryOutcome::Deferred(output.to_owned()));
+    }
+    if output.starts_with("host-recovery state=") {
+        return Ok(HostRecoveryOutcome::Complete(output.to_owned()));
+    }
+    bail!("inactive host recovery helper returned unexpected output: {output:?}")
 }
 
 fn destination_map(destinations: &[Destination]) -> Result<BTreeMap<String, String>> {
@@ -2610,6 +2770,44 @@ mod tests {
             ]
             .map(str::to_owned)
         );
+    }
+
+    #[test]
+    fn classifies_inactive_host_recovery_output() {
+        let complete = "host-recovery state=disconnected peer=mac";
+        let deferred = "host-recovery state=deferred peer=mac";
+        assert!(matches!(
+            parse_host_recovery_output(complete).unwrap(),
+            HostRecoveryOutcome::Complete(summary) if summary == complete
+        ));
+        assert!(matches!(
+            parse_host_recovery_output(deferred).unwrap(),
+            HostRecoveryOutcome::Deferred(summary) if summary == deferred
+        ));
+        assert!(parse_host_recovery_output("unexpected").is_err());
+    }
+
+    #[test]
+    fn schedules_only_inactive_pending_host_recoveries() {
+        let mac = "68:5E:DD:55:7F:56".to_owned();
+        let omarchy = "E8:BF:B8:59:59:06".to_owned();
+        let mut pending = [mac.clone(), omarchy.clone()].into_iter().collect();
+
+        assert_eq!(
+            take_inactive_recoveries(&mut pending, &BTreeSet::new(), &mac),
+            vec![omarchy]
+        );
+        assert_eq!(pending, [mac].into_iter().collect());
+    }
+
+    #[test]
+    fn leaves_an_in_progress_recovery_pending() {
+        let mac = "68:5E:DD:55:7F:56".to_owned();
+        let mut pending = [mac.clone()].into_iter().collect();
+        let in_progress = [mac.clone()].into_iter().collect();
+
+        assert!(take_inactive_recoveries(&mut pending, &in_progress, "other").is_empty());
+        assert_eq!(pending, [mac].into_iter().collect());
     }
 
     #[test]
