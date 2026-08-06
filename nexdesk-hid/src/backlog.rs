@@ -3,8 +3,8 @@ use std::{collections::BTreeMap, time::Duration};
 use crate::hci_latency::CompletionSample;
 
 const WINDOW_REPORTS: usize = 64;
-const SEVERE_P95: Duration = Duration::from_millis(350);
-const REQUIRED_SEVERE_WINDOWS: u8 = 2;
+const SEVERE_P95: Duration = Duration::from_millis(120);
+const REQUIRED_SEVERE_WINDOWS: u8 = 4;
 const STARTUP_GRACE: Duration = Duration::from_secs(30);
 const SAMPLE_GAP_RESET: Duration = Duration::from_secs(2);
 const INCIDENT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
@@ -172,19 +172,32 @@ mod tests {
     }
 
     #[test]
-    fn requires_two_consecutive_severe_windows() {
+    fn requires_four_consecutive_severe_windows() {
         let mut detector = Detector::new(Duration::ZERO);
-        let now = STARTUP_GRACE;
-        let (first, now) = feed_window(&mut detector, MAC, MAC, 700, now);
-        assert!(matches!(first, Some(Assessment::Suspected(_))));
+        let mut now = STARTUP_GRACE;
+        for expected_windows in 1..REQUIRED_SEVERE_WINDOWS {
+            let (assessment, next) = feed_window(&mut detector, MAC, MAC, 700, now);
+            let Some(Assessment::Suspected(metrics)) = assessment else {
+                panic!("expected a suspected backlog");
+            };
+            assert_eq!(metrics.consecutive_severe_windows, expected_windows);
+            now = next;
+        }
 
-        let (second, _) = feed_window(&mut detector, MAC, MAC, 700, now);
-        let Some(Assessment::Detected(metrics)) = second else {
+        let (detected, _) = feed_window(&mut detector, MAC, MAC, 700, now);
+        let Some(Assessment::Detected(metrics)) = detected else {
             panic!("expected a detected backlog");
         };
         assert_eq!(metrics.peer, MAC);
         assert_eq!(metrics.p95, Duration::from_millis(700));
-        assert_eq!(metrics.consecutive_severe_windows, 2);
+        assert_eq!(metrics.consecutive_severe_windows, REQUIRED_SEVERE_WINDOWS);
+    }
+
+    #[test]
+    fn ignores_latency_below_the_user_visible_threshold() {
+        let mut detector = Detector::new(Duration::ZERO);
+        let (assessment, _) = feed_window(&mut detector, MAC, MAC, 119, STARTUP_GRACE);
+        assert_eq!(assessment, None);
     }
 
     #[test]
@@ -193,7 +206,7 @@ mod tests {
         let (suspected, now) = feed_window(&mut detector, MAC, MAC, 500, STARTUP_GRACE);
         assert!(matches!(suspected, Some(Assessment::Suspected(_))));
 
-        let (cleared, _) = feed_window(&mut detector, MAC, MAC, 200, now);
+        let (cleared, _) = feed_window(&mut detector, MAC, MAC, 80, now);
         assert!(matches!(cleared, Some(Assessment::Cleared(_))));
     }
 
@@ -236,17 +249,23 @@ mod tests {
     #[test]
     fn cooldown_prevents_recovery_loops() {
         let mut detector = Detector::new(Duration::ZERO);
-        let (_, now) = feed_window(&mut detector, MAC, MAC, 700, STARTUP_GRACE);
+        let mut now = STARTUP_GRACE;
+        for _ in 1..REQUIRED_SEVERE_WINDOWS {
+            (_, now) = feed_window(&mut detector, MAC, MAC, 700, now);
+        }
         let (detected, mut now) = feed_window(&mut detector, MAC, MAC, 700, now);
         assert!(matches!(detected, Some(Assessment::Detected(_))));
 
-        let (_, next) = feed_window(&mut detector, MAC, MAC, 700, now);
-        now = next;
+        for _ in 1..REQUIRED_SEVERE_WINDOWS {
+            (_, now) = feed_window(&mut detector, MAC, MAC, 700, now);
+        }
         let (suppressed, _) = feed_window(&mut detector, MAC, MAC, 700, now);
         assert_eq!(suppressed, None);
 
         now += INCIDENT_COOLDOWN;
-        let (_, now) = feed_window(&mut detector, MAC, MAC, 700, now);
+        for _ in 1..REQUIRED_SEVERE_WINDOWS {
+            (_, now) = feed_window(&mut detector, MAC, MAC, 700, now);
+        }
         let (detected_again, _) = feed_window(&mut detector, MAC, MAC, 700, now);
         assert!(matches!(detected_again, Some(Assessment::Detected(_))));
     }
