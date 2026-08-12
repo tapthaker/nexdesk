@@ -6,7 +6,7 @@ Nexdesk selects controllers by permanent Bluetooth address rather than the unsta
 
 | Identity | Permanent address | Production traffic |
 | --- | --- | --- |
-| `Nexdesk Keyboard` | `88:A2:9E:5E:6D:88` | SliceMK BLE source and both keyboard host sessions |
+| `Nexdesk Keyboard` | `88:A2:9E:5E:6D:88` | SliceMK BLE source, merged local USB keyboard input, and both keyboard host sessions |
 | `Nexdesk Trackpad` | `6C:4C:BC:B5:44:FE` | Physical A1535 source and both Trackpad host sessions |
 
 The expected connected topology is:
@@ -25,6 +25,8 @@ UB500 (normally hci1)
 
 The physical Trackpad may be absent while it sleeps. Both host Trackpad ACLs and their virtualized control sessions remain independent of source availability.
 
+A USB keyboard is a local Pi input and does not add an ACL to this topology. Its reports use the existing `Nexdesk Keyboard` host sessions.
+
 Before every Trackpad service start, `nexdesk-trackpad-link-mode` resolves the UB500 by `6C:4C:BC:B5:44:FE` and enforces:
 
 ```text
@@ -35,6 +37,22 @@ Link policy: HOLD SNIFF PARK
 `RSWITCH` remains disabled. The runtime also checks every completed host ACL through the kernel. A host session is admitted only in the local Central role; a Peripheral ACL is disconnected only on the UB500 and retried outbound.
 
 Ethernet at `192.168.86.104` is the maintenance path. The Raspberry Pi `dtoverlay=disable-wifi` overlay keeps `wlan0` and `brcmfmac` absent without disabling onboard Bluetooth.
+
+## USB keyboard acceptance
+
+The keyboard router polls for Linux `BUS_USB` event interfaces with supported keyboard or Consumer Control keys. It grabs each matching interface exclusively, translates evdev transitions into the existing Bluetooth report IDs, and merges state with the native SliceMK reports. Discovery is capability-based because `/dev/input/eventN` paths may change on every reconnect.
+
+No Bluetooth pairing or controller change is needed. With the service already running, follow only USB source lifecycle records and then connect the keyboard to the Pi:
+
+```bash
+sudo journalctl -fu nexdesk-hid.service -g 'keyboard-route input=usb'
+```
+
+Acceptance requires a `state=connected` record within one second, normal typing and supported media keys on the currently selected host, and no duplicate local Pi input. Test Command/Super+`[` and Command/Super+`]` from the USB keyboard. After unplugging it while a key is held, the selected host must receive that source's release while SliceMK input continues normally. A key held simultaneously on the SliceMK must remain held until the SliceMK releases it.
+
+A composite keyboard can produce multiple connected records because its keyboard and media controls use separate evdev interfaces. This is expected. Lifecycle diagnostics include only the event path, device name, and error; they never include key codes, reports, or keystrokes.
+
+USB keyboard capture is on by default. Use `route --no-usb-keyboards` only when a connected USB keyboard must remain local to the Pi. The current proxy does not mirror host Caps Lock, Num Lock, or Scroll Lock output to physical USB LEDs, and the host-facing keyboard report remains six-key rollover.
 
 ## LAN-only routing
 
@@ -233,6 +251,7 @@ Acceptance requires:
 - `nexdesk-lan-only.service` is active, no default route exists, the LAN gateway is reachable, and a public route lookup is prohibited.
 - Controller names and permanent addresses remain correct.
 - SliceMK is encrypted on the onboard controller and appears as `SliceMK ErgoDox Keyboard`.
+- Any connected USB keyboard produces `keyboard-route input=usb ... state=connected` and does not add a Bluetooth ACL.
 - Both services are active and enabled.
 - Both UB500 host links are `CENTRAL AUTH ENCRYPT`; the physical source is either asleep or also `CENTRAL AUTH ENCRYPT`.
 - Trackpad host role verification and channel establishment do not wait for physical-source native mode.

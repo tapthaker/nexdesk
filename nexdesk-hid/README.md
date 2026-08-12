@@ -1,24 +1,29 @@
 # Nexdesk HID Switch
 
-`nexdesk-hid` is a local, low-latency HID input switch. It exclusively captures the SliceMK from Linux and proxies its native keyboard, Consumer Control, and mouse reports to one of two connected computers.
+`nexdesk-hid` is a local, low-latency HID input switch. It exclusively captures the SliceMK and any hot-plugged USB keyboards on the Raspberry Pi, then proxies their input to one of two connected computers through the existing `Nexdesk Keyboard` Bluetooth identity.
 
 ## Controls
 
 - Command/Super+`[` selects the left computer (Omarchy).
 - Command/Super+`]` selects the right computer (MacBook Air).
 
+The shortcut may be entered on either the SliceMK or a captured USB keyboard.
+
 The bracket press is consumed. Switching releases keyboard, Consumer Control, and mouse-button state on the old destination, clears held input state, and initializes all three reports on the new destination. Any key or button held during a switch must be released and pressed again.
 
 The router reads the SliceMK's native reports from `hidraw` without translating Linux input codes. It mirrors the source descriptor: report 1 is the keyboard, report 2 carries media keys such as volume, and report 3 carries mouse movement, buttons, and scrolling. All evdev interfaces belonging to the source are grabbed only to prevent duplicate local input.
 
-Both outbound HID connections stay open, so switching does not wait for Bluetooth reconnection. Input reports never travel over the network. The service atomically publishes the current destination to `/run/nexdesk-hid/selected` so an isolated trackpad service can follow the same manual selection.
+USB keyboards are read through Linux evdev and translated into those existing keyboard and Consumer Control reports. Per-device state is merged, so releasing or unplugging one keyboard cannot release a key that remains held on another. The SliceMK report remains byte-for-byte native while it is the only active source.
+
+Both outbound HID connections stay open, so switching and USB hotplug do not wait for Bluetooth reconnection. Input reports never travel over the network. The service atomically publishes the current destination to `/run/nexdesk-hid/selected` so an isolated trackpad service can follow the same manual selection.
 
 ## Active hardware
 
 - Router: Raspberry Pi 5 `nexdesk-pi`
 - Keyboard identity: onboard Bluetooth `88:A2:9E:5E:6D:88`
 - Reserved trackpad identity: TP-Link UB500 `6C:4C:BC:B5:44:FE`
-- Input keyboard: SliceMK `CB:2C:0C:C4:DD:35` over BLE on the onboard controller
+- Primary input keyboard: SliceMK `CB:2C:0C:C4:DD:35` over BLE on the onboard controller
+- Additional input: any supported USB keyboard connected locally to the Pi
 - Left host: Omarchy `E8:BF:B8:59:59:06`
 - Right host: MacBook Air `68:5E:DD:55:7F:56`
 
@@ -48,6 +53,22 @@ ssh -t nexdesk-pi 'sudo journalctl -fu nexdesk-hid.service'
 ```
 
 The service selects the Bluetooth adapter by permanent address, because Linux may change its `hciN` name after reboot. After Bluetooth deployment and pairing are complete, `scripts/install-lan-only-routing.sh` can persistently restrict the appliance to its directly attached Ethernet LAN; it requires the explicit `NEXDESK_ENABLE_LAN_ONLY=1` opt-in. See the operations guide before applying it.
+
+## USB keyboard proxy
+
+Plug a USB keyboard, including a keyboard receiver dongle, into the running Pi. The router discovers forwardable USB evdev interfaces within one second, grabs them exclusively, and sends standard keyboard and common media, browser, and brightness keys through the already-open Bluetooth sessions. Composite keyboards may expose separate keyboard and Consumer Control interfaces; the router captures and merges both.
+
+No new Bluetooth device is created and no host re-pairing is required: the host continues to see `Nexdesk Keyboard`. Input follows the same selected destination as the SliceMK. Unplugging a keyboard immediately removes only that source's held state; the SliceMK and other USB keyboards continue routing.
+
+The host-facing descriptor is six-key rollover. More than six simultaneous non-modifier keys produce the standard HID rollover report until the held set returns to six. Host lock-LED output is not currently mirrored to USB keyboard LEDs. USB keyboard capture is enabled by default and can be disabled for a direct invocation with `route --no-usb-keyboards`.
+
+Verify hotplug without recording key payloads:
+
+```bash
+sudo journalctl -fu nexdesk-hid.service -g 'keyboard-route input=usb'
+```
+
+See [`docs/operations.md`](docs/operations.md) for the Pi-side acceptance check.
 
 ## Pairing
 
@@ -148,4 +169,4 @@ Monitor native SliceMK reports without grabbing it:
 sudo /usr/local/bin/nexdesk-hid input-monitor --hid-reports
 ```
 
-Raw HID device numbers are unstable across Bluetooth reconnections. The switch therefore discovers the exact HID name `SliceMK ErgoDox` unless `--device` is supplied explicitly, then grabs every associated evdev interface by the source's physical and unique identities.
+Raw HID device numbers are unstable across Bluetooth reconnections. The switch therefore discovers the exact HID name `SliceMK ErgoDox` unless `--device` is supplied explicitly, then grabs every associated evdev interface by the source's physical and unique identities. USB event numbers are also unstable; the hotplug monitor discovers eligible `BUS_USB` keyboard interfaces by capability rather than persisting `/dev/input/eventN` paths.
