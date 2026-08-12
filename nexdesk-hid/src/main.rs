@@ -5,6 +5,7 @@ mod hci_latency;
 mod hci_monitor;
 mod hid;
 mod input;
+pub mod keyboard;
 mod routing;
 mod session;
 mod trackpad_hid;
