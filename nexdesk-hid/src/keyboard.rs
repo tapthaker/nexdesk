@@ -214,11 +214,21 @@ pub fn supports_linux_key(code: u16) -> bool {
 
 /// Merges complete HID state reports from independent keyboards. A key remains
 /// held until every source that holds it releases or disconnects.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct InputReportMerger<S: Ord> {
     keyboards: BTreeMap<S, [u8; 8]>,
     consumers: BTreeMap<S, [u8; 12]>,
     mouse_buttons: BTreeMap<S, u8>,
+}
+
+impl<S: Ord> Default for InputReportMerger<S> {
+    fn default() -> Self {
+        Self {
+            keyboards: BTreeMap::new(),
+            consumers: BTreeMap::new(),
+            mouse_buttons: BTreeMap::new(),
+        }
+    }
 }
 
 impl<S: Ord> InputReportMerger<S> {
@@ -226,20 +236,32 @@ impl<S: Ord> InputReportMerger<S> {
         match report {
             HidReport::Keyboard(payload) => {
                 let previous = merged_keyboard(&self.keyboards);
-                self.keyboards.insert(source, payload);
+                if payload == [0; 8] {
+                    self.keyboards.remove(&source);
+                } else {
+                    self.keyboards.insert(source, payload);
+                }
                 let current = merged_keyboard(&self.keyboards);
                 (current != previous).then_some(HidReport::Keyboard(current))
             }
             HidReport::Consumer(payload) => {
                 let previous = merged_consumer(&self.consumers);
-                self.consumers.insert(source, payload);
+                if payload == [0; 12] {
+                    self.consumers.remove(&source);
+                } else {
+                    self.consumers.insert(source, payload);
+                }
                 let current = merged_consumer(&self.consumers);
                 (current != previous).then_some(HidReport::Consumer(current))
             }
             HidReport::Mouse(mut payload) => {
                 let previous_buttons = merged_mouse_buttons(&self.mouse_buttons);
-                self.mouse_buttons
-                    .insert(source, payload[0] & MOUSE_BUTTON_MASK);
+                let buttons = payload[0] & MOUSE_BUTTON_MASK;
+                if buttons == 0 {
+                    self.mouse_buttons.remove(&source);
+                } else {
+                    self.mouse_buttons.insert(source, buttons);
+                }
                 let current_buttons = merged_mouse_buttons(&self.mouse_buttons);
                 let has_relative_input = payload[1..].iter().any(|byte| *byte != 0);
                 payload[0] = current_buttons;
@@ -283,8 +305,15 @@ impl<S: Ord> InputReportMerger<S> {
 }
 
 fn merged_keyboard<S: Ord>(sources: &BTreeMap<S, [u8; 8]>) -> [u8; 8] {
+    if sources.len() == 1 {
+        return *sources
+            .values()
+            .next()
+            .expect("single keyboard source must have one value");
+    }
+
     let mut payload = [0_u8; 8];
-    let mut usages = BTreeSet::new();
+    let mut usages = Vec::with_capacity(6);
     let mut error = None;
     for source in sources.values() {
         payload[0] |= source[0];
@@ -292,9 +321,8 @@ fn merged_keyboard<S: Ord>(sources: &BTreeMap<S, [u8; 8]>) -> [u8; 8] {
             match *usage {
                 0 => {}
                 1..=3 => error = Some(error.map_or(*usage, |current: u8| current.min(*usage))),
-                usage => {
-                    usages.insert(usage);
-                }
+                usage if !usages.contains(&usage) => usages.push(usage),
+                _ => {}
             }
         }
     }
@@ -312,12 +340,24 @@ fn merged_keyboard<S: Ord>(sources: &BTreeMap<S, [u8; 8]>) -> [u8; 8] {
 }
 
 fn merged_consumer<S: Ord>(sources: &BTreeMap<S, [u8; 12]>) -> [u8; 12] {
-    let usages = sources
+    if sources.len() == 1 {
+        return *sources
+            .values()
+            .next()
+            .expect("single consumer source must have one value");
+    }
+
+    let mut usages = Vec::with_capacity(6);
+    for usage in sources
         .values()
         .flat_map(|payload| payload.chunks_exact(2))
         .map(|usage| u16::from_le_bytes([usage[0], usage[1]]))
         .filter(|usage| *usage != 0)
-        .collect::<BTreeSet<_>>();
+    {
+        if !usages.contains(&usage) {
+            usages.push(usage);
+        }
+    }
     let mut payload = [0_u8; 12];
     for (slot, usage) in payload.chunks_exact_mut(2).zip(usages) {
         slot.copy_from_slice(&usage.to_le_bytes());
@@ -381,6 +421,22 @@ mod tests {
         assert_eq!(linux_key_to_consumer_usage(164), Some(0x00cd));
         assert!(supports_linux_key(125));
         assert!(!supports_linux_key(272)); // BTN_LEFT is not a keyboard key.
+    }
+
+    #[test]
+    fn preserves_a_single_sources_native_report_order() {
+        let mut merger = InputReportMerger::default();
+        let native_keyboard = HidReport::Keyboard([0x02, 0, 0x05, 0, 0x04, 0, 0, 0]);
+        let native_consumer = consumer(&[0x00ea, 0x00e9]);
+
+        assert_eq!(
+            merger.apply("slicemk", native_keyboard),
+            Some(native_keyboard)
+        );
+        assert_eq!(
+            merger.apply("slicemk", native_consumer),
+            Some(native_consumer)
+        );
     }
 
     #[test]

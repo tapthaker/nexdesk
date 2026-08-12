@@ -5,10 +5,11 @@ mod hci_latency;
 mod hci_monitor;
 mod hid;
 mod input;
-pub mod keyboard;
+mod keyboard;
 mod routing;
 mod session;
 mod trackpad_hid;
+mod usb_keyboard;
 
 use std::{num::NonZeroU32, path::PathBuf, time::Duration};
 
@@ -28,7 +29,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Route the SliceMK to one of two Bluetooth hosts.
+    /// Route the SliceMK and hot-plugged USB keyboards to one Bluetooth host.
     Route {
         /// BlueZ adapter name or permanent Bluetooth address.
         #[arg(long, default_value = "hci0")]
@@ -45,6 +46,10 @@ enum Command {
         /// Exact raw HID name used for automatic discovery.
         #[arg(long, default_value = DEFAULT_HID_NAME)]
         name: String,
+
+        /// Disable automatic capture of hot-plugged USB keyboards.
+        #[arg(long)]
+        no_usb_keyboards: bool,
 
         /// Bluetooth address selected by Command/Super+[.
         #[arg(long)]
@@ -156,6 +161,7 @@ fn main() -> Result<()> {
             alias,
             device,
             name,
+            no_usb_keyboards,
             left_host,
             right_host,
             selected,
@@ -171,6 +177,7 @@ fn main() -> Result<()> {
                 selected,
                 route_state,
                 input: CaptureOptions { device, name },
+                usb_keyboards: !no_usb_keyboards,
             },
         ),
         Command::HidServer {
@@ -270,6 +277,7 @@ mod tests {
             Command::Route {
                 adapter,
                 name,
+                no_usb_keyboards,
                 left_host,
                 right_host,
                 selected,
@@ -277,12 +285,34 @@ mod tests {
             } => {
                 assert_eq!(adapter, "hci0");
                 assert_eq!(name, DEFAULT_HID_NAME);
+                assert!(!no_usb_keyboards);
                 assert_eq!(left_host.to_string(), "E8:BF:B8:59:59:06");
                 assert_eq!(right_host.to_string(), "68:5E:DD:55:7F:56");
                 assert_eq!(selected, "left");
             }
             _ => panic!("expected route command"),
         }
+    }
+
+    #[test]
+    fn parses_usb_keyboard_opt_out() {
+        let cli = Cli::try_parse_from([
+            "nexdesk-hid",
+            "route",
+            "--left-host",
+            "E8:BF:B8:59:59:06",
+            "--right-host",
+            "68:5E:DD:55:7F:56",
+            "--no-usb-keyboards",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Route {
+                no_usb_keyboards: true,
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -18,8 +18,10 @@ use tokio::sync::mpsc;
 use crate::{
     hid::{HidReport, SLICEMK_REPORT_DESCRIPTOR},
     input::{self, CaptureOptions},
+    keyboard::InputReportMerger,
     routing::{Destination, HidRouter, ReportRouting, RouteAction},
     session::{self, ChannelExit, ChannelLifecycle},
+    usb_keyboard::{self, UsbKeyboardEvent, UsbKeyboardId},
 };
 
 // BlueZ's input plugin already owns the standard HID profile UUID because it
@@ -41,6 +43,7 @@ pub struct RoutingOptions {
     pub selected: String,
     pub route_state: Option<PathBuf>,
     pub input: CaptureOptions,
+    pub usb_keyboards: bool,
 }
 
 pub fn serve(options: ServerOptions) -> Result<()> {
@@ -265,11 +268,27 @@ async fn serve_transport_loop(
     }
 }
 
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum InputSource {
+    SliceMk,
+    Usb(UsbKeyboardId),
+}
+
 #[derive(Debug)]
 enum RouterEvent {
-    Report(HidReport),
-    InputConnected,
-    InputDisconnected(String),
+    Report {
+        source: InputSource,
+        report: HidReport,
+    },
+    InputConnected {
+        source: InputSource,
+        name: String,
+    },
+    InputDisconnected {
+        source: InputSource,
+        name: String,
+        error: String,
+    },
 }
 
 struct PeerChannel {
@@ -308,6 +327,7 @@ async fn serve_routing_loop(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut router = HidRouter::new(options.destinations)?;
+    let mut input_reports = InputReportMerger::default();
     let initial_actions = router.select(&options.selected)?;
     if let Some(path) = options.route_state.as_deref() {
         publish_selected(path, &options.selected)?;
@@ -316,6 +336,7 @@ async fn serve_routing_loop(
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let input_event_tx = event_tx.clone();
+    let slicemk_options = options.input.clone();
     std::thread::Builder::new()
         .name("keyboard-input".to_owned())
         .spawn(move || {
@@ -324,17 +345,25 @@ async fn serve_routing_loop(
                 let mut connected = false;
                 let ready_tx = input_event_tx.clone();
                 let callback_tx = input_event_tx.clone();
+                let source_name = slicemk_options.name.clone();
+                let ready_name = source_name.clone();
                 let result = input::capture(
-                    options.input.clone(),
+                    slicemk_options.clone(),
                     || {
                         connected = true;
                         ready_tx
-                            .send(RouterEvent::InputConnected)
+                            .send(RouterEvent::InputConnected {
+                                source: InputSource::SliceMk,
+                                name: ready_name.clone(),
+                            })
                             .map_err(|_| eyre!("keyboard router stopped"))
                     },
                     move |report| {
                         callback_tx
-                            .send(RouterEvent::Report(report))
+                            .send(RouterEvent::Report {
+                                source: InputSource::SliceMk,
+                                report,
+                            })
                             .map_err(|_| eyre!("keyboard router stopped"))
                     },
                 );
@@ -343,7 +372,11 @@ async fn serve_routing_loop(
                     .unwrap_or_else(|error| format!("{error:#}"));
                 if (connected || !waiting_reported)
                     && input_event_tx
-                        .send(RouterEvent::InputDisconnected(error))
+                        .send(RouterEvent::InputDisconnected {
+                            source: InputSource::SliceMk,
+                            name: source_name,
+                            error,
+                        })
                         .is_err()
                 {
                     return;
@@ -352,7 +385,44 @@ async fn serve_routing_loop(
                 std::thread::sleep(Duration::from_secs(1));
             }
         })
-        .wrap_err("failed to start the keyboard input thread")?;
+        .wrap_err("failed to start the SliceMK input thread")?;
+
+    if options.usb_keyboards {
+        let usb_event_tx = event_tx.clone();
+        std::thread::Builder::new()
+            .name("usb-keyboard-monitor".to_owned())
+            .spawn(move || {
+                let result = usb_keyboard::capture_hotplugged(move |event| {
+                    let event = match event {
+                        UsbKeyboardEvent::Connected { id, name } => RouterEvent::InputConnected {
+                            source: InputSource::Usb(id),
+                            name,
+                        },
+                        UsbKeyboardEvent::Report { id, report } => RouterEvent::Report {
+                            source: InputSource::Usb(id),
+                            report,
+                        },
+                        UsbKeyboardEvent::Disconnected { id, name, error } => {
+                            RouterEvent::InputDisconnected {
+                                source: InputSource::Usb(id),
+                                name,
+                                error,
+                            }
+                        }
+                    };
+                    usb_event_tx
+                        .send(event)
+                        .map_err(|_| eyre!("keyboard router stopped"))
+                });
+                if let Err(error) = result {
+                    crate::diagnostics::error(format!(
+                        "keyboard-route input=usb state=monitor-stopped error={error:#}"
+                    ));
+                }
+            })
+            .wrap_err("failed to start the USB keyboard monitor thread")?;
+        println!("keyboard-route input=usb state=watching");
+    }
 
     let (peer_event_tx, mut peer_event_rx) = mpsc::unbounded_channel();
     for remote_address in remote_addresses {
@@ -401,38 +471,89 @@ async fn serve_routing_loop(
                 None => bail!("Bluetooth host connection manager stopped unexpectedly"),
             },
             event = event_rx.recv() => match event {
-                Some(RouterEvent::Report(report)) => {
-                    match router.apply_report_with_hotkeys(report)? {
-                        ReportRouting::None => {}
-                        ReportRouting::Report(action) => dispatch(&mut peers, action),
-                        ReportRouting::Force { label, actions } => {
-                            for action in actions {
-                                dispatch(&mut peers, action);
-                            }
-                            if let Some(path) = options.route_state.as_deref() {
-                                publish_selected(path, &label)?;
-                            }
-                            println!("keyboard-route selected={label} source=shortcut state=switched");
-                        }
+                Some(RouterEvent::Report { source, report }) => {
+                    if let Some(report) = input_reports.apply(source, report) {
+                        route_input_report(
+                            &mut router,
+                            &mut peers,
+                            report,
+                            options.route_state.as_deref(),
+                        )?;
                     }
                 }
-                Some(RouterEvent::InputConnected) => {
-                    println!("keyboard-route input=connected");
+                Some(RouterEvent::InputConnected { source, name }) => {
+                    log_input_connected(&source, &name);
                 }
-                Some(RouterEvent::InputDisconnected(error)) => {
-                    for action in router.release_selected() {
-                        dispatch(&mut peers, action);
+                Some(RouterEvent::InputDisconnected { source, name, error }) => {
+                    for report in input_reports.remove(&source) {
+                        route_input_report(
+                            &mut router,
+                            &mut peers,
+                            report,
+                            options.route_state.as_deref(),
+                        )?;
                     }
-                    crate::diagnostics::error(format!("keyboard-route input=waiting state=disconnected error={error:?}"));
+                    log_input_disconnected(&source, &name, &error);
                 }
                 None => bail!("keyboard routing event source stopped unexpectedly"),
             },
             result = tokio::signal::ctrl_c() => {
                 result.wrap_err("failed to listen for the shutdown signal")?;
+                for action in router.release_selected() {
+                    dispatch(&mut peers, action);
+                }
                 println!("bluetooth-hid shutdown=signal");
                 return Ok(());
             }
         }
+    }
+}
+
+fn route_input_report(
+    router: &mut HidRouter,
+    peers: &mut BTreeMap<String, PeerChannel>,
+    report: HidReport,
+    route_state: Option<&Path>,
+) -> Result<()> {
+    match router.apply_report_with_hotkeys(report)? {
+        ReportRouting::None => {}
+        ReportRouting::Report(action) => dispatch(peers, action),
+        ReportRouting::Force { label, actions } => {
+            for action in actions {
+                dispatch(peers, action);
+            }
+            if let Some(path) = route_state {
+                publish_selected(path, &label)?;
+            }
+            println!("keyboard-route selected={label} source=shortcut state=switched");
+        }
+    }
+    Ok(())
+}
+
+fn log_input_connected(source: &InputSource, name: &str) {
+    match source {
+        InputSource::SliceMk => {
+            println!("keyboard-route input=slicemk name={name:?} state=connected");
+        }
+        InputSource::Usb(id) => {
+            println!(
+                "keyboard-route input=usb device={:?} name={name:?} state=connected",
+                id.path()
+            );
+        }
+    }
+}
+
+fn log_input_disconnected(source: &InputSource, name: &str, error: &str) {
+    match source {
+        InputSource::SliceMk => crate::diagnostics::error(format!(
+            "keyboard-route input=slicemk name={name:?} state=waiting error={error:?}"
+        )),
+        InputSource::Usb(id) => crate::diagnostics::error(format!(
+            "keyboard-route input=usb device={:?} name={name:?} state=disconnected error={error:?}",
+            id.path()
+        )),
     }
 }
 
